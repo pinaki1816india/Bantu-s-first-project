@@ -1,0 +1,6 @@
+agent/status.json
+agent/log.txt
+agent/inbox/*.json
+agent/outbox/*.json
+agent/done/*.json
+__pycache__/
