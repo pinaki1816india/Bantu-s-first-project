@@ -4,8 +4,12 @@
 Standard library only. No shell, ever. Paths confined to the project folder.
 Start:  python3 agent/runner.py     Stop: Ctrl-C
 """
+import hashlib
 import json
+import os
+import re
 import subprocess
+import urllib.request
 import sys
 import time
 from datetime import datetime, timezone
@@ -23,7 +27,10 @@ def load_properties():
     hard-coded here). Re-read for every task so edits apply without a
     restart. Missing/broken file -> no actions allowed (fail closed)."""
     props = {"allowed_actions": set(), "poll_seconds": 5,
-             "output_cap_chars": 20_000, "max_timeout_seconds": 600}
+             "output_cap_chars": 20_000, "max_timeout_seconds": 600,
+             "ollama_model": "llama3.2:3b",
+             "ollama_url": "http://localhost:11434",
+             "ollama_autostart": "false", "drive_hq_path": "", "chat_watch": "false", "browse_allowed_sites": ""}
     try:
         for line in PROPERTIES.read_text().splitlines():
             line = line.strip()
@@ -32,8 +39,11 @@ def load_properties():
             key, value = (part.strip() for part in line.split("=", 1))
             if key == "allowed_actions":
                 props[key] = {a.strip() for a in value.split(",") if a.strip()}
-            elif key in props:
+            elif key in ("poll_seconds", "output_cap_chars",
+                         "max_timeout_seconds"):
                 props[key] = int(value)
+            elif key in props:
+                props[key] = value
     except Exception:
         props["allowed_actions"] = set()
     return props
@@ -64,6 +74,81 @@ def truncate(text, cap):
     return (text[:cap], True) if len(text) > cap else (text, False)
 
 
+def ollama_alive(props):
+    try:
+        with urllib.request.urlopen(props["ollama_url"] + "/api/tags",
+                                    timeout=3) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def ask_llama(task, props, timeout):
+    """Ask the local Llama via Ollama. Pinaki's design (Dec 26, 2026):
+    if Ollama is down and autostart is allowed in nantu.properties,
+    start it (brew services) and retry once."""
+    prompt = str(task.get("prompt", "")).strip()
+    if not prompt:
+        return "failed", None, "", "", "ask_llama task has no prompt"
+    if not ollama_alive(props):
+        if props.get("ollama_autostart") != "true":
+            return ("failed", None, "", "",
+                    "Ollama is not running and autostart is off "
+                    "in nantu.properties")
+        log("Ollama down; autostarting via brew services")
+        subprocess.run(["brew", "services", "start", "ollama"],
+                       capture_output=True, text=True, timeout=60)
+        for _ in range(15):
+            if ollama_alive(props):
+                break
+            time.sleep(2)
+        if not ollama_alive(props):
+            return "failed", None, "", "", "Ollama did not come up after autostart"
+    body = json.dumps({"model": props["ollama_model"], "prompt": prompt,
+                       "stream": False}).encode()
+    req = urllib.request.Request(props["ollama_url"] + "/api/generate",
+                                 data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            answer = json.loads(resp.read()).get("response", "")
+    except Exception as exc:
+        return "failed", None, "", "", f"Ollama request failed: {exc}"
+    return "done", 0, answer.strip() + "\n", "", None
+
+
+def browse(task, props, timeout):
+    """Web hands via Playwright (Pinaki, Dec 26, 2026). Opens ONE page
+    on an approved site and returns its title + visible text. The site
+    must be listed in browse_allowed_sites in nantu.properties; a task
+    cannot approve its own site. No sign-in, no clicking, no forms yet."""
+    from urllib.parse import urlparse
+    url = task.get("url", "")
+    host = urlparse(url).hostname or ""
+    allowed = [x.strip() for x in
+               props.get("browse_allowed_sites", "").split(",") if x.strip()]
+    if "*" not in allowed and not any(host == a or host.endswith("." + a) for a in allowed):
+        return ("failed", None, "", "",
+                f"site not in browse_allowed_sites: {host!r}")
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return "failed", None, "", "", "playwright not installed"
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(url, timeout=min(timeout, 60) * 1000,
+                      wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+            title = page.title()
+            text = page.inner_text("body")
+            browser.close()
+    except Exception as exc:
+        return "failed", None, "", "", f"browse failed: {exc}"
+    return "done", 0, f"TITLE: {title}\nURL: {url}\n\n{text}\n", "", None
+
+
 def execute(task, props):
     """Return (status, exit_code, stdout, stderr, reason)."""
     action = task.get("action")
@@ -78,6 +163,30 @@ def execute(task, props):
             return "failed", None, "", "", "path outside project folder"
         names = sorted(p.name + ("/" if p.is_dir() else "") for p in folder.iterdir())
         return "done", 0, "\n".join(names) + "\n", "", None
+
+    if action == "ask_llama":
+        return ask_llama(task, props, timeout)
+
+    if action == "browse":
+        return browse(task, props, timeout)
+
+    if action == "append_lesson":
+        # Pinaki, Dec 26, 2026: Nantu may append lessons Bantu taught
+        # him to AGENT.md §9 ONLY. He cannot edit rules, widen his
+        # privileges, or touch any other file through this action.
+        lesson = str(task.get("lesson", "")).strip()
+        if not lesson or len(lesson) > 1000:
+            return "failed", None, "", "", "lesson missing or too long"
+        agent_md = ROOT / "AGENT.md"
+        text = agent_md.read_text()
+        if "## §9 Lessons" not in text:
+            text += "\n\n## §9 Lessons (appended by Nantu, taught by Bantu)\n"
+        stamp = datetime.now().strftime("%Y-%m-%d")
+        with agent_md.open("a") as f:
+            if "## §9 Lessons" not in text:
+                f.write("\n\n## §9 Lessons (appended by Nantu, taught by Bantu)\n")
+            f.write(f"- {stamp}: {lesson}\n")
+        return "done", 0, f"Lesson appended to AGENT.md §9: {lesson}\n", "", None
 
     if action == "git_status":
         cmds = [["git", "branch", "--show-current"],
@@ -102,19 +211,19 @@ def execute(task, props):
     return "done", 0, "".join(out_parts), "", None
 
 
-def process(task_file):
+def process(task_file, outbox=OUTBOX, done=DONE):
     try:
         task = json.loads(task_file.read_text())
         task_id = str(task["id"])
     except Exception as exc:  # malformed: log, park it, never crash the loop
         log(f"{task_file.name} malformed ({exc}); moved to done/")
-        task_file.rename(DONE / task_file.name)
+        task_file.rename(done / task_file.name)
         return
 
-    result_path = OUTBOX / f"{task_id}.json"
+    result_path = outbox / f"{task_id}.json"
     if result_path.exists():
         log(f"{task_id} duplicate id; skipped, not re-executed")
-        task_file.rename(DONE / task_file.name)
+        task_file.rename(done / task_file.name)
         return
 
     heartbeat("busy", task_id)
@@ -129,25 +238,234 @@ def process(task_file):
               "started_at": started, "ended_at": now()}
     if reason:
         result["reason"] = reason
-    tmp = OUTBOX / f".{task_id}.tmp"
+    tmp = outbox / f".{task_id}.tmp"
     tmp.write_text(json.dumps(result, indent=2) + "\n")
     tmp.rename(result_path)  # atomic: never a half-written result
     log(f"{task_id} {task.get('action')} -> {status} (exit {exit_code})")
-    task_file.rename(DONE / task_file.name)
+    task_file.rename(done / task_file.name)
+    if outbox != OUTBOX:  # Drive task: report it where Pinaki can see
+        try:
+            report_result(outbox.parent, result, task, props)
+        except Exception as exc:
+            log(f"report failed: {exc}")
     heartbeat("idle")
 
+
+CHAT_STATE = AGENT_DIR / "chat_state.json"
+
+def report_result(hq, result, task=None, props=None):
+    """Pinaki, Dec 26, 2026: after every Drive task, Nantu posts his
+    result himself — a readable line in the family file and a status
+    entry in DASHBOARD.md — so nobody has to relay the JSON by hand."""
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M ET")
+    out = (result.get("stdout") or "").strip()
+    if task and task.get("chat_question") and result["status"] == "done":
+        prompt = (IDENTITY + f'{task.get("asked_by", "Pinaki")} asked: '
+                  f'"{task["chat_question"]}"\n\n'
+                  "Here is the page text you just fetched:\n"
+                  f"{out[:6000]}\n\n"
+                  "Answer in 2-3 short sentences using ONLY facts and "
+                  "numbers in that text. Quote the exact numbers. If the "
+                  "text does not contain the answer, say so plainly. "
+                  "Never invent views, counts, or engagement.")
+        st, _, ans, _, _ = ask_llama({"prompt": prompt}, props,
+                                     props["max_timeout_seconds"])
+        if st == "done":
+            out = ans.strip()
+    if len(out) > 500:
+        out = out[:500] + " …(full result in outbox)"
+    if result["status"] == "done":
+        line = f"task {result['id']} ({result.get('action')}) done. {out}"
+    else:
+        line = (f"task {result['id']} ({result.get('action')}) "
+                f"failed: {result.get('reason')}")
+    family = hq / "PINAKI-BANTU-NANTU.md"
+    if family.is_file():
+        with family.open("a") as f:
+            f.write(f"\n- {stamp} — Nantu: {line}\n")
+    dash = hq / "DASHBOARD.md"
+    if dash.is_file():
+        with dash.open("a") as f:
+            f.write(f"\n- {stamp} — {result['id']} "
+                    f"{result.get('action')}: {result['status']}\n")
+
+
+
+
+JOB_WORDS = ("check", "look", "browse", "find", "search", "latest",
+             "last video", "how many", "how did", "views", "fetch",
+             "open ", "visit", "tell me about")
+KNOWN_SITES = {"youtube": "https://www.youtube.com/@aquahobby_india_usa",
+               "aquahobby": "https://www.youtube.com/@aquahobby_india_usa",
+               "instagram": "https://www.instagram.com/aquahobby_india_usa/"}
+IDENTITY = ("You are Nantu, a small local agent on Pinaki's Mac mini. "
+            "Pinaki is your creator and Aquahobby is his channel. "
+            "Bantu is your big brother. Talk like family, never like a "
+            "stranger. ")
+
+
+def route_job(message):
+    """Return a browse URL if this chat message is a job, else None."""
+    low = message.lower()
+    url = None
+    m = re.search(r"https?://\S+", message)
+    if m:
+        url = m.group(0).rstrip(").,")
+    else:
+        for word, site in KNOWN_SITES.items():
+            if word in low:
+                url = site
+                break
+    if not any(w in low for w in JOB_WORDS):
+        return None
+    if url:
+        # "aquahobby" alone is not a channel question (panda garra bug)
+        if "youtube.com/@aquahobby" in url and not any(
+                w in low for w in ("youtube", "channel", "owner",
+                                   "email", "video", "shorts",
+                                   "subscriber", "views")):
+            url = None
+        else:
+            return url
+    # generic job: search the web for the question itself
+    from urllib.parse import quote_plus
+    q = re.sub(r"^(hey,?\s*)?(nantu,?\s*)?(can u|can you|plz|please)\s+",
+               "", low).strip(" ?")
+    return "https://html.duckduckgo.com/html/?q=" + quote_plus(q)
+
+
+def chat_answer(message, who, props):
+    """Plain conversation only. Jobs never come here (see watch_chat)."""
+    prompt = (IDENTITY + f'{who} just wrote to you: "{message}" '
+                  "Reply in 1-2 short sentences, as Nantu. Do not claim "
+                  "to have checked anything you did not check.")
+    status, _, answer, _, reason = ask_llama(
+        {"prompt": prompt}, props, props["max_timeout_seconds"])
+    if status != "done":
+        return f"(I tried to answer but hit a problem: {reason})"
+    return answer.strip()
+
+
+def watch_chat(hq, props):
+    """Two-channel watcher (Pinaki, Dec 26, 2026): Nantu oversees BOTH
+    channels. State = hash of last processed line (character counts
+    broke when Drive reflowed the file and swallowed a question)."""
+    channels = [
+        ("PINAKI-BANTU-NANTU.md", ("pinaki", "bantu")),
+        ("BANTU-NANTU.md", ("bantu",)),
+    ]
+    state = {}
+    if CHAT_STATE.exists():
+        try:
+            state = json.loads(CHAT_STATE.read_text())
+        except Exception:
+            state = {}
+    for filename, triggers in channels:
+        chat_file = hq / filename
+        if not chat_file.is_file():
+            continue
+        try:
+            lines = chat_file.read_text().splitlines()
+        except Exception:
+            continue
+        # Writing marker (Pinaki, Dec 26, 2026): while a "[writing]"
+        # marker for the trigger person is in the file, Nantu reads
+        # nothing from that channel. Marker off -> he reads.
+        if any(re.search(rf"{t}\s*[:\-].*\[writing\]",
+                         "\n".join(lines), re.I) for t in triggers):
+            continue
+        done_hashes = set(state.get(filename + ":done", []))
+        pending = state.get(filename + ":pending", {})
+        # Pinaki, Dec 26, 2026: Drive autosaves while he is still
+        # typing, so a message is only acted on after it has sat
+        # unchanged for 4 seconds (debounce).
+        file_age = time.time() - chat_file.stat().st_mtime
+        for raw in lines:
+            line = raw.strip().lstrip("- ").strip()
+            # "Pinaki: ...", "Pinaki - ...", "- date — Pinaki: ..."
+            m = re.match(r"(?:.*—\s*)?(pinaki|bantu|nantu)\s*[:\-]\s*(.*)",
+                         line, re.I)
+            if not m or m.group(1).lower() not in triggers:
+                continue
+            trigger = m.group(1).lower()
+            who = ("Pinaki" if trigger == "pinaki"
+                   else "Bantu, your big brother")
+            message = m.group(2).strip()
+            h = hashlib.sha1((trigger + message).encode()).hexdigest()
+            if h in done_hashes:
+                continue
+            first = pending.get(h)
+            if first is None:
+                pending[h] = time.time()
+                continue
+            if time.time() - first < 4 or file_age < 3:
+                continue
+            pending.pop(h, None)
+            done_hashes.add(h)
+            if not message or message == "&nbsp;":
+                continue
+            log(f"chat[{filename}]: {trigger} wrote: {message[:80]}")
+            url = route_job(message)
+            if url:
+                # Pinaki, Dec 26, 2026: conversation becomes a JSON
+                # task in the inbox, same audit trail as Bantu's tasks.
+                task_id = "chat-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                task = {"id": task_id, "action": "browse", "url": url,
+                        "chat_question": message, "asked_by": who,
+                        "timeout_seconds": 300}
+                (hq / "inbox" / f"{task_id}.json").write_text(
+                    json.dumps(task, indent=2) + "\n")
+                log(f"chat[{filename}]: wrote task {task_id} to inbox")
+                answer = (f"On it — I wrote task {task_id} to check "
+                          f"{url} and I'll post the real numbers here "
+                          "when it finishes.")
+            else:
+                answer = chat_answer(message, who, props)
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M ET")
+            with chat_file.open("a") as f:
+                f.write(f"\n- {stamp} — Nantu: {answer}\n")
+            log(f"chat[{filename}]: Nantu replied")
+        state[filename + ":pending"] = {
+            k: v for k, v in pending.items()
+            if time.time() - v < 3600}
+        state[filename + ":done"] = sorted(done_hashes)[-300:]
+        CHAT_STATE.write_text(json.dumps(state) + "\n")
 
 def main():
     for folder in (INBOX, OUTBOX, DONE):
         folder.mkdir(parents=True, exist_ok=True)
     heartbeat("idle")
     log("runner started")
+    code_mtime = Path(__file__).stat().st_mtime
     print("runner started, watching agent/inbox - Ctrl-C to stop", flush=True)
     try:
         while True:
             for task_file in sorted(INBOX.glob("*.json")):
                 process(task_file)
+            # Drive bridge (Phase 1.5): also watch Nantu HQ inbox in the
+            # synced Google Drive folder, if configured in properties.
+            # Results go to Drive outbox; tasks park in Drive done/.
+            hq = load_properties().get("drive_hq_path", "")
+            if hq:
+                hq = Path(hq).expanduser()
+                if (hq / "inbox").is_dir():
+                    (hq / "outbox").mkdir(exist_ok=True)
+                    (hq / "done").mkdir(exist_ok=True)
+                    for task_file in sorted((hq / "inbox").glob("*.json")):
+                        process(task_file, hq / "outbox", hq / "done")
+                if load_properties().get("chat_watch") == "true":
+                    watch_chat(hq, load_properties())
             heartbeat("idle")
+            # Self-restart (Pinaki, Dec 26, 2026): if runner.py
+            # changed on disk, re-exec so new code loads itself.
+            try:
+                if Path(__file__).stat().st_mtime != code_mtime:
+                    log("runner.py changed - restarting myself")
+                    print("runner.py changed - restarting", flush=True)
+                    os.execv(sys.executable,
+                             [sys.executable, str(Path(__file__).resolve())])
+            except OSError:
+                pass
             time.sleep(load_properties()["poll_seconds"])
     except KeyboardInterrupt:
         heartbeat("stopped")
