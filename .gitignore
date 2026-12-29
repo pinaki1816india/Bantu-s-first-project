@@ -6,3 +6,8 @@ agent/done/*.json
 __pycache__/
 .DS_Store
 agent/chat_state.json
+.venv-voice/
+agent/voice.log
+agent/live_test_result.txt
+agent/live_test_v5.py
+agent/live_test_v5b.py
