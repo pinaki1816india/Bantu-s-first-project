@@ -80,6 +80,8 @@
 | `run_python` | Run a Python file in the project | File inside project only; argv args; no shell |
 | `list_files` | List names in a folder | Inside project only; names only; read-only |
 | `git_status` | Current branch + `git status --porcelain` | Read-only; no commit/push/pull |
+| `inventory_drive` | List Drive files (name/size/kind/date) | Read-only; source root from properties; Nantu HQ excluded |
+| `copy_file` | Copy one Drive file to Bantu's reels | See §10; verify size+SHA-256; never delete/overwrite |
 
 Anything not in this table does not run. Adding an action is a design
 change: Bantu proposes, Pinaki approves, this file and the runner are
@@ -166,6 +168,89 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
   either chat file, Nantu does not read that channel. He reads only
   when the marker is off. A 4-second stability debounce also applies,
   because Drive autosaves mid-typing.
+## §9 Lessons (appended by Nantu, taught by Bantu)
+
 - 2026-12-26: Answer in plain sentences, never raw JSON. Temperatures in Celsius first (Pinaki does not read Fahrenheit). Cite the actual page read, not a search-results URL. (Taught by Bantu, Dec 26, 2026, after the panda garra task.)
 - 2026-12-26: When asked what you learned, answer from your actual work today (tasks, board, AGENT.md), never random trivia. Your limits are concrete: no shell, no paths outside the project, no deleting, no credentials. (Taught by Bantu, Dec 26, 2026, basics drill.)
 - 2026-12-28: Report a task's output exactly as the result shows it; never substitute a familiar or expected output. On Dec 28 hello.py printed 'Hello from Bantu's first project! Pinaki + Bantu, coding together.' — not 'Hello, World!'. (Taught by Bantu, Dec 28, 2026, basics drill.)
+
+## §10 Drive copy capability (Pinaki approved Dec 28, 2026)
+
+- `copy_file` copies ONE file per task from the synced Google Drive
+  folder (`copy_source_root` in `nantu.properties`) to
+  `/Volumes/EXTERNAL HD/Aquahobby/Bantu's reels/` (`copy_dest_root`),
+  into `pics/` for pictures, `videos/` for videos, `other/` otherwise.
+  Those roots live in properties, never in a task file. Nothing else
+  on the external HD may be touched — §2.3's Aquahobby-only rule stands.
+- `..`, absolute source paths, symlinked path components, and the
+  excluded `Nantu HQ` folder are refused. Existing destination files
+  are never overwritten (identical copy = reported already-present).
+- Every copy is verified by exact size + SHA-256 before it counts.
+- **Deletion is Nantu's job too** (Pinaki, Dec 28, 2026: the entire
+  task is done by Nantu). Only when a task sets
+  `delete_source_after_verify` AND `allow_delete_after_verify=true`
+  in properties AND size+SHA-256 verification passed, Nantu moves
+  the synced Drive source to the Mac Trash (Drive sync removes it);
+  never a permanent unlink. Hold list in properties
+  (`delete_hold_names`: IMG_8374.MOV, IMG_8376.MOV,
+  2027-02-03_cabinet-gourami-sand.mp4) is copy+verify only, never
+  deleted. Nantu HQ and non-pic/video OTHER files untouched.
+- `inventory_drive` is the read-only first step: list first, copy
+  only what Bantu tasks by name after Pinaki sees the inventory.
+- **macOS permission (Pinaki, Dec 28, 2026):** first external-HD
+  access popped a macOS removable-volume/TCC prompt for the Python
+  runner; Pinaki clicked yes and only then copying started. That
+  grant is tied to that python binary / launch method — launching
+  the runner differently, or a Python update, may re-prompt, and a
+  copy task will stall waiting if nobody is at the Mac. Never try
+  to bypass macOS security; report the stall. Unattended copying
+  needs: external HD mounted, Mac awake and plugged in, runner
+  running, permission already granted. Evidence Dec 28: after the
+  one grant, all remaining batches completed unattended with no
+  further popups. Optional (Pinaki's choice only, Bantu/Nantu never
+  change security settings): System Settings > Privacy & Security
+  > Full Disk Access > add the python3 binary the runner uses.
+- **Token-saving batch model (Pinaki approved Dec 28):** one batch
+  task, Nantu self-reports exact counts on the board, Bantu reads
+  only the final summary — no per-file polling/supervision.
+
+## §11 Voice window (Pinaki approved Dec 28, 2026)
+
+- `agent/voice.py` v2 is a LOCAL WEB window: stdlib http.server on
+  127.0.0.1 only (free port, printed in a startup banner with the
+  version), opened in the default browser via webbrowser. Emerald
+  brother-gourami avatar (`agent/assets/nantu.png`, different colour
+  family from Bantu's blue-purple), transcript, typing entry, and a
+  push-to-talk button. Typing and speaking are equal inputs.
+- UNIVERSAL / cross-platform (Pinaki, Dec 28, 2026): the voice
+  program must later run on Windows too. Ears: local Whisper
+  (faster-whisper). Mouth: **pyttsx3** Python package (offline;
+  SAPI5 on Windows, NSSpeechSynthesizer on macOS, eSpeak on Linux)
+  — NOT macOS-only `/usr/bin/say` (that remains only as a fallback
+  if pyttsx3 is not installed yet). Window: local web page, NOT
+  tkinter — Tk dropped Dec 28, 2026: macOS CommandLineTools old
+  Tk 8.5 rendered blank/invisible three times (PNG unsupported,
+  layout clipping, white-on-white) with the verified-current file.
+  Paths via pathlib, argv subprocess, no shell. Brain: existing
+  Ollama llama3.2:3b over HTTP. Endpoints: /api/chat, /api/talk,
+  /avatar.png, /api/health. Never bind beyond 127.0.0.1.
+- One-time setup (both OSes): `python3 agent/setup_voice.py`
+  (Windows: `py agent\setup_voice.py`) creates `.venv-voice` and
+  installs faster-whisper, sounddevice, scipy, pyttsx3.
+  `setup_voice.sh` is only a thin wrapper now. First Talk press
+  triggers the OS microphone popup — Pinaki clicks yes/allow once.
+- Voice gives NO extra powers. Chat gets a spoken reply; a task
+  becomes the same JSON file in the local `agent/inbox`, executed by
+  runner.py under `nantu.properties` exactly like board tasks.
+- Destructive requests (confirm words in properties, e.g. delete)
+  are repeated back and wait for a spoken/typed "yes" before any
+  task file is dropped. No yes = nothing happens.
+- Results are spoken exactly as the outbox JSON shows (§9 rule):
+  exact counts, never invented. Launch (separate process, runner
+  keeps running; no Ctrl+C of runner needed), from project root:
+  macOS typing-only `python3 agent/voice.py` (browser opens; if
+  not, copy the printed http://127.0.0.1:PORT/ URL); after setup
+  `.venv-voice/bin/python3 agent/voice.py` for Talk.
+  Windows after setup: `.venv-voice\Scripts\python.exe agent\voice.py`
+  (untested on Windows as of Dec 28, 2026 — first Windows run is
+  the test; expect microphone-permission prompt).

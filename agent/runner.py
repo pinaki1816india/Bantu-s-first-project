@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import urllib.request
 import sys
@@ -30,7 +31,10 @@ def load_properties():
              "output_cap_chars": 20_000, "max_timeout_seconds": 600,
              "ollama_model": "llama3.2:3b",
              "ollama_url": "http://localhost:11434",
-             "ollama_autostart": "false", "drive_hq_path": "", "chat_watch": "false", "browse_allowed_sites": ""}
+             "ollama_autostart": "false", "drive_hq_path": "", "chat_watch": "false", "browse_allowed_sites": "",
+             "copy_source_root": "", "copy_dest_root": "",
+             "copy_exclude_dirs": "Nantu HQ",
+             "allow_delete_after_verify": "false", "delete_hold_names": ""}
     try:
         for line in PROPERTIES.read_text().splitlines():
             line = line.strip()
@@ -88,6 +92,12 @@ def ask_llama(task, props, timeout):
     if Ollama is down and autostart is allowed in nantu.properties,
     start it (brew services) and retry once."""
     prompt = str(task.get("prompt", "")).strip()
+    if prompt and "Today is" not in prompt:
+        prompt = (f"Today is {datetime.now().astimezone().strftime('%A, %B %d, %Y')}. "
+                  "It is 2026. Never invent news, dates or facts; "
+                  "current events must be checked online, not answered "
+                  "from memory. Speak to Pinaki in second person.\n"
+                  + prompt)
     if not prompt:
         return "failed", None, "", "", "ask_llama task has no prompt"
     if not ollama_alive(props):
@@ -148,6 +158,195 @@ def browse(task, props, timeout):
         return "failed", None, "", "", f"browse failed: {exc}"
     return "done", 0, f"TITLE: {title}\nURL: {url}\n\n{text}\n", "", None
 
+PIC_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
+            ".tif", ".tiff", ".bmp", ".dng", ".cr2", ".nef", ".arw"}
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".mpg",
+              ".mpeg", ".wmv", ".3gp"}
+
+
+def file_kind(name):
+    ext = Path(name).suffix.lower()
+    if ext in PIC_EXTS:
+        return "pic"
+    if ext in VIDEO_EXTS:
+        return "video"
+    return "other"
+
+
+def _root_from_props(props, key):
+    raw = (props.get(key) or "").strip()
+    if not raw:
+        return None
+    root = Path(raw).expanduser()
+    # Roots come from nantu.properties only (Pinaki/Bantu), never a task.
+    # A symlinked root is refused: the real folder must be named openly.
+    if root.is_symlink() or not root.is_dir():
+        return None
+    return root.resolve()
+
+
+def _inside(root, candidate):
+    return candidate == root or root in candidate.parents
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inventory_drive(task, props):
+    """Pinaki, Dec 28, 2026: list Drive files before any copying.
+    Read-only. Source root from properties; Nantu HQ excluded."""
+    src_root = _root_from_props(props, "copy_source_root")
+    if src_root is None:
+        return "failed", None, "", "", "copy_source_root missing/not a folder in nantu.properties"
+    excludes = {x.strip() for x in
+                (props.get("copy_exclude_dirs") or "").split(",") if x.strip()}
+    flags = [str(x).lower() for x in task.get("flag_names", [])]
+    rows, totals, skipped = [], {}, 0
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(src_root)
+        dirnames[:] = [d for d in dirnames
+                       if not (Path(dirpath) / d).is_symlink()
+                       and not (rel_dir == Path(".") and d in excludes)]
+        for name in filenames:
+            p = Path(dirpath) / name
+            if p.is_symlink() or name.startswith("."):
+                skipped += 1
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                skipped += 1
+                continue
+            kind = file_kind(name)
+            rel = str(p.relative_to(src_root))
+            totals.setdefault(kind, [0, 0])
+            totals[kind][0] += 1
+            totals[kind][1] += st.st_size
+            flag = " FLAG-IMMINENT" if any(f in rel.lower() for f in flags) else ""
+            mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
+            rows.append((st.st_size, f"{rel}|{st.st_size}|{kind}|{mtime}{flag}"))
+    rows.sort(reverse=True)
+    total_n = sum(v[0] for v in totals.values())
+    total_b = sum(v[1] for v in totals.values())
+    lines = [f"INVENTORY source={src_root}",
+             f"TOTAL files={total_n} bytes={total_b} skipped={skipped}"]
+    for kind in ("pic", "video", "other"):
+        n, b = totals.get(kind, [0, 0])
+        lines.append(f"{kind.upper()} files={n} bytes={b}")
+    lines.append("FILES relpath|bytes|kind|modified (largest first)")
+    lines += [row for _, row in rows[:300]]
+    if len(rows) > 300:
+        lines.append(f"... {len(rows)-300} more files not listed (totals above are complete)")
+    return "done", 0, "\n".join(lines) + "\n", "", None
+
+
+def _trash_source_after_verify(task, props, src, rel):
+    """Pinaki Dec 28: Nantu does the ENTIRE task incl. deletion.
+    Only when task flag + properties gate + not on hold list.
+    Move synced Drive file to Mac Trash (Drive sync then removes it);
+    never permanent unlink."""
+    if not task.get("delete_source_after_verify"):
+        return "drive_original_kept=true"
+    if str(props.get("allow_delete_after_verify","")).lower() != "true":
+        return "drive_original_kept=true delete_refused=properties_gate_off"
+    holds={x.strip() for x in (props.get("delete_hold_names") or "").split(",") if x.strip()}
+    if src.name in holds:
+        return "drive_original_kept=true delete_held=pinaki_hold_list"
+    trash=Path.home()/".Trash"
+    if not trash.is_dir():
+        return "drive_original_kept=true delete_failed=no_mac_trash"
+    dest=trash/src.name; n=1
+    while dest.exists() or dest.is_symlink():
+        dest=trash/f"{src.stem} (nantu {n}){src.suffix}"; n+=1
+    try:
+        shutil.move(str(src), str(dest))
+    except Exception as exc:
+        return f"drive_original_kept=true delete_failed={exc}"
+    return f"source_trashed=mac_trash trash_path={dest}"
+
+
+def copy_file(task, props):
+    """Pinaki, Dec 28, 2026: narrow Drive -> external HD copy.
+    Source only under copy_source_root, destination only under
+    copy_dest_root (Bantu's reels) in pics/ videos/ other/.
+    Verify size + SHA-256. Never delete, never overwrite."""
+    src_root = _root_from_props(props, "copy_source_root")
+    dst_root = _root_from_props(props, "copy_dest_root")
+    if src_root is None or dst_root is None:
+        return "failed", None, "", "", "copy roots missing/not folders in nantu.properties"
+    rel = str(task.get("source", "")).strip()
+    if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+        return "failed", None, "", "", "source must be a relative path inside Drive"
+    excludes = {x.strip() for x in
+                (props.get("copy_exclude_dirs") or "").split(",") if x.strip()}
+    if Path(rel).parts and Path(rel).parts[0] in excludes:
+        return "failed", None, "", "", f"source is in excluded folder: {Path(rel).parts[0]}"
+    src = src_root / rel
+    # Reject any symlinked component on the way to the source file.
+    probe = src_root
+    for part in Path(rel).parts:
+        probe = probe / part
+        if probe.is_symlink():
+            return "failed", None, "", "", "symlink in source path refused"
+    src = src.resolve()
+    if not _inside(src_root, src) or not src.is_file():
+        return "failed", None, "", "", "source not a file inside Drive root"
+    kind = file_kind(src.name)
+    sub = {"pic": "pics", "video": "videos"}.get(kind, "other")
+    for name in ("pics", "videos"):
+        folder = dst_root / name
+        if folder.is_symlink():
+            return "failed", None, "", "", f"destination subfolder is a symlink: {name}"
+        folder.mkdir(exist_ok=True)
+    dst_dir = dst_root / sub
+    if dst_dir.is_symlink():
+        return "failed", None, "", "", "destination subfolder is a symlink"
+    dst_dir.mkdir(exist_ok=True)
+    dst = (dst_dir / src.name).resolve()
+    if not _inside(dst_root, dst):
+        return "failed", None, "", "", "destination escapes Bantu's reels"
+    src_size, src_hash = src.stat().st_size, _sha256(src)
+    if dst.exists():
+        if dst.is_file() and dst.stat().st_size == src_size and _sha256(dst) == src_hash:
+            note=_trash_source_after_verify(task, props, src, rel)
+            return ("done", 0,
+                    f"ALREADY_PRESENT verified dest={dst} bytes={src_size} sha256={src_hash} {note}\n",
+                    "", None)
+        return "failed", None, "", "", f"destination exists with different content, not overwriting: {dst}"
+    tmp = dst_dir / f".{src.name}.nantu-part"
+    if tmp.exists() or tmp.is_symlink():
+        return "failed", None, "", "", f"partial-copy temp already exists: {tmp.name}"
+    try:
+        with src.open("rb") as fin, tmp.open("xb") as fout:
+            while True:
+                chunk = fin.read(1024 * 1024)
+                if not chunk:
+                    break
+                fout.write(chunk)
+            fout.flush()
+            os.fsync(fout.fileno())
+        if tmp.stat().st_size != src_size or _sha256(tmp) != src_hash:
+            tmp.unlink()
+            return "failed", None, "", "", "copy verification failed (size/sha256); partial removed, Drive original untouched"
+        tmp.rename(dst)
+    except Exception as exc:
+        try:
+            if tmp.exists() and not tmp.is_symlink():
+                tmp.unlink()
+        except OSError:
+            pass
+        return "failed", None, "", "", f"copy failed: {exc}"
+    note=_trash_source_after_verify(task, props, src, rel)
+    return ("done", 0,
+            f"COPIED verified source={rel} dest={dst} kind={kind} "
+            f"bytes={src_size} sha256={src_hash} {note}\n",
+            "", None)
+
 
 def execute(task, props):
     """Return (status, exit_code, stdout, stderr, reason)."""
@@ -169,6 +368,12 @@ def execute(task, props):
 
     if action == "browse":
         return browse(task, props, timeout)
+
+    if action == "inventory_drive":
+        return inventory_drive(task, props)
+
+    if action == "copy_file":
+        return copy_file(task, props)
 
     if action == "append_lesson":
         # Pinaki, Dec 26, 2026: Nantu may append lessons Bantu taught
@@ -260,11 +465,11 @@ def report_result(hq, result, task=None, props=None):
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M ET")
     out = (result.get("stdout") or "").strip()
     if task and task.get("chat_question") and result["status"] == "done":
-        prompt = (IDENTITY + f'{task.get("asked_by", "Pinaki")} asked: '
+        prompt = (identity() + f'{task.get("asked_by", "Pinaki")} asked: '
                   f'"{task["chat_question"]}"\n\n'
                   "Here is the page text you just fetched:\n"
                   f"{out[:6000]}\n\n"
-                  "Answer in 2-3 short sentences using ONLY facts and "
+                  "Brief him in 2-4 short sentences, second person, ""naming source and date if shown, using ONLY facts and "
                   "numbers in that text. Quote the exact numbers. If the "
                   "text does not contain the answer, say so plainly. "
                   "Never invent views, counts, or engagement.")
@@ -294,14 +499,25 @@ def report_result(hq, result, task=None, props=None):
 
 JOB_WORDS = ("check", "look", "browse", "find", "search", "latest",
              "last video", "how many", "how did", "views", "fetch",
-             "open ", "visit", "tell me about")
+             "open ", "visit", "tell me about", "news", "today",
+             "yesterday", "happened", "happening", "headline",
+             "currently", "going on")
 KNOWN_SITES = {"youtube": "https://www.youtube.com/@aquahobby_india_usa",
                "aquahobby": "https://www.youtube.com/@aquahobby_india_usa",
                "instagram": "https://www.instagram.com/aquahobby_india_usa/"}
-IDENTITY = ("You are Nantu, a small local agent on Pinaki's Mac mini. "
-            "Pinaki is your creator and Aquahobby is his channel. "
-            "Bantu is your big brother. Talk like family, never like a "
-            "stranger. ")
+def identity():
+    return ("You are Nantu, a small local agent on Pinaki's Mac mini. "
+            f"Today is {datetime.now().astimezone().strftime('%A, %B %d, %Y')}. "
+            "It is 2026. Pinaki is your creator (a man, he/him, never "
+            "she/her) and Aquahobby is his channel. Bantu is your big "
+            "brother. Speak TO Pinaki in second person, short and "
+            "natural, like family — never third person, never "
+            "'Confirmed, Pinaki has confirmed' bureaucratese. Never "
+            "invent facts, dates or news; current events must be "
+            "checked online first, never answered from memory. "
+            "When corrected, accept and do it, never the opposite. ")
+
+IDENTITY = identity()
 
 
 def route_job(message):
@@ -318,6 +534,17 @@ def route_job(message):
                 break
     if not any(w in low for w in JOB_WORDS):
         return None
+    # News/current-events: search the news, never the Aquahobby
+    # channel and never Llama memory (Dec 28, 2026 hallucinations).
+    if any(w in low for w in ("news", "happened", "happening",
+                              "headline", "going on", "yesterday")) \
+            and not any(w in low for w in ("aquahobby", "subscriber",
+                                           "my channel", "my video")):
+        from urllib.parse import quote_plus
+        q = re.sub(r"^(hey,?\s*)?(nantu,?\s*)?(can u|can you|plz|please)\s+",
+                   "", low).strip(" ?")
+        return ("https://www.bing.com/news/search?q="
+                + quote_plus(q + " news"))
     if url:
         # "aquahobby" alone is not a channel question (panda garra bug)
         if "youtube.com/@aquahobby" in url and not any(
@@ -331,12 +558,12 @@ def route_job(message):
     from urllib.parse import quote_plus
     q = re.sub(r"^(hey,?\s*)?(nantu,?\s*)?(can u|can you|plz|please)\s+",
                "", low).strip(" ?")
-    return "https://html.duckduckgo.com/html/?q=" + quote_plus(q)
+    return "https://www.bing.com/search?q=" + quote_plus(q)
 
 
 def chat_answer(message, who, props):
     """Plain conversation only. Jobs never come here (see watch_chat)."""
-    prompt = (IDENTITY + f'{who} just wrote to you: "{message}" '
+    prompt = (identity() + f'{who} just wrote to you: "{message}" '
                   "Reply in 1-2 short sentences, as Nantu. Do not claim "
                   "to have checked anything you did not check.")
     status, _, answer, _, reason = ask_llama(
