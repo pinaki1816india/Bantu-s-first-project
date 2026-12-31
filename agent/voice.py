@@ -57,7 +57,7 @@ def brain_identity():
         "EVIDENCE RULE: never invent facts, numbers, dates, or news. "
         "Current events, news, latest/today/yesterday, prices, scores "
         "and anything time-sensitive must be CHECKED on the internet "
-        "(your Playwright browse task) before answering — never "
+        "(your Playwright crawl task) before answering — never "
         "answer them from memory. If you have not checked, say "
         "'I have not checked yet' plainly. "
         "When Pinaki corrects you (e.g. 'you need to check the "
@@ -131,9 +131,12 @@ def task_for(text):
     t = text.lower()
     tid = time.strftime("%Y-%m-%d") + "-voice-" + uuid.uuid4().hex[:6]
     if is_news_intent(text):
-        return {"id": tid, "action": "browse", "url": news_url(text),
+        # Crawl (Pinaki approved Dec 31, 2026): search, then follow
+        # into real articles and cite them; no sign-in/forms.
+        return {"id": tid, "action": "crawl", "url": news_url(text),
+                "goal": text,
                 "chat_question": text, "asked_by": "Pinaki",
-                "timeout_seconds": 180}
+                "timeout_seconds": 300}
     if "inventory" in t:
         return {"id": tid, "action": "inventory_drive", "timeout_seconds": 300}
     if "git status" in t:
@@ -145,12 +148,14 @@ def task_for(text):
         if m:
             url = m.group(1)
             if not url.startswith("http"): url = "https://" + url
-            return {"id": tid, "action": "browse", "url": url,
+            return {"id": tid, "action": "crawl", "url": url,
+                    "goal": text,
                     "chat_question": text, "asked_by": "Pinaki",
-                    "timeout_seconds": 120}
-        return {"id": tid, "action": "browse", "url": news_url(text),
+                    "timeout_seconds": 300}
+        return {"id": tid, "action": "crawl", "url": news_url(text),
+                "goal": text,
                 "chat_question": text, "asked_by": "Pinaki",
-                "timeout_seconds": 180}
+                "timeout_seconds": 300}
     if "copy" in t:
         m = re.search(r"copy\s+(?:the\s+)?(\S+)", text, re.I)
         if m:
@@ -198,13 +203,12 @@ def summarize_browse(page_text, question):
     """Speak findings FROM the fetched page only, with source/date.
     Falls back to verbatim snippets if the brain is down — never
     invents, never bare 'Task done.'"""
-    src = ""
-    m = re.search(r"^URL:\s*(\S+)", page_text, re.M)
-    if m: src = m.group(1)
+    urls = re.findall(r"^URL:\s*(\S+)", page_text, re.M)
+    src = urls[-1] if urls else ""  # deepest real page read
     try:
         prompt = (brain_identity()
                   + f'Pinaki asked: "{question}"\n\n'
-                  "Here is the page text you just fetched with "
+                  "Here are the pages you just read with "
                   "Playwright:\n" + page_text[:7000] + "\n\n"
                   "Brief Pinaki in 2-4 short sentences, second person, "
                   "using ONLY facts, dates and numbers in that text. "
@@ -242,7 +246,7 @@ def result_text(data, task=None):
     if status != "done":
         return (f"That check failed: {reason or 'no reason given'}. "
                 "I have no findings, and I won't guess.")
-    if task and task.get("action") == "browse":
+    if task and task.get("action") in ("browse", "crawl"):
         if not out:
             return ("I checked online but got an empty page back. "
                     "No findings — I won't guess.")
@@ -932,7 +936,7 @@ if __name__ == "__main__":
                   "happened in last 2 days?"):
             assert classify(q) == "task", q
             _t = task_for(q)
-            assert _t["action"] == "browse", _t
+            assert _t["action"] == "crawl", _t
             assert "bing.com/news" in _t["url"], _t
             assert _t["chat_question"] == q
         assert "2026" in brain_identity()

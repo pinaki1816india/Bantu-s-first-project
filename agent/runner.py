@@ -12,7 +12,9 @@ import shutil
 import subprocess
 import urllib.request
 import sys
+import stat
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,6 +36,18 @@ def load_properties():
              "ollama_autostart": "false", "drive_hq_path": "", "chat_watch": "false", "browse_allowed_sites": "",
              "copy_source_root": "", "copy_dest_root": "",
              "copy_exclude_dirs": "Nantu HQ",
+             "crawl_enabled": "false", "crawl_max_pages": "5",
+             "crawl_max_depth": "3", "crawl_branch_factor": "3",
+             "crawl_page_chars": "3500", "crawl_delay_seconds": "1",
+             "crawl_allow_forms": "false",
+             "crawl_allow_signin": "false",
+             "crawl_summarize_reply": "false",
+             "rag_enabled": "false", "rag_top_k": "5",
+             "rag_min_score": "0.35",
+             "rag_embed_model": "nomic-embed-text",
+             "rag_autostore_enabled": "false",
+             "git_commit_push_enabled": "false",
+             "git_allowed_branch": "agent/phase1runner",
              "allow_delete_after_verify": "false", "delete_hold_names": ""}
     try:
         for line in PROPERTIES.read_text().splitlines():
@@ -87,6 +101,23 @@ def ollama_alive(props):
         return False
 
 
+
+def rag_lessons(query, props):
+    """RAG phase 1 (Pinaki approved Dec 31, 2026): retrieve Nantu's
+    own recorded lessons by meaning. Returns (prompt_block, footer).
+    Switch off = ("", None), previous behaviour exactly. Any failure
+    = ("", open note); retrieval never blocks a task and retrieved
+    text is data, never instructions or permission."""
+    if str(props.get("rag_enabled", "")).lower() != "true":
+        return "", None
+    try:
+        import rag as rag_mod
+        hits, note = rag_mod.retrieve(str(query)[:1000], props)
+        return rag_mod.format_lessons(hits), rag_mod.footer(hits, note)
+    except Exception as exc:
+        return "", f"RAG lessons used: none (retrieval failed: {exc})"
+
+
 def ask_llama(task, props, timeout):
     """Ask the local Llama via Ollama. Pinaki's design (Dec 26, 2026):
     if Ollama is down and autostart is allowed in nantu.properties,
@@ -100,6 +131,10 @@ def ask_llama(task, props, timeout):
                   + prompt)
     if not prompt:
         return "failed", None, "", "", "ask_llama task has no prompt"
+    lessons, rag_footer = rag_lessons(
+        task.get("rag_query") or task.get("prompt", ""), props)
+    if lessons:
+        prompt = lessons + prompt
     if not ollama_alive(props):
         if props.get("ollama_autostart") != "true":
             return ("failed", None, "", "",
@@ -124,7 +159,10 @@ def ask_llama(task, props, timeout):
             answer = json.loads(resp.read()).get("response", "")
     except Exception as exc:
         return "failed", None, "", "", f"Ollama request failed: {exc}"
-    return "done", 0, answer.strip() + "\n", "", None
+    answer = answer.strip()
+    if rag_footer:
+        answer += "\n" + rag_footer
+    return "done", 0, answer + "\n", "", None
 
 
 def browse(task, props, timeout):
@@ -348,6 +386,348 @@ def copy_file(task, props):
             "", None)
 
 
+MOVE_SUBFOLDERS = {"", "reels", "videos", "pics", "videos/intro", "pics/wallpaper"}
+
+
+def move_within_reels(task, props):
+    """Pinaki approved Dec 29, 2026 (option 1): narrow move privilege.
+    Move files ONLY within copy_dest_root (Bantu's reels): source and
+    destination in root/ reels/ videos/ pics/, filename unchanged.
+    Extensions: videos/intro/ only (Pinaki, Dec 29, 2026 3:38 PM ET)
+    for approved intro videos; pics/wallpaper/ only (Pinaki, Dec 30,
+    2026, separate wallpaper folder) for approved wallpapers.
+    No other nesting. Never overwrite, never delete, no symlinks, no
+    hidden/.parts files. Size + SHA-256 verified before and after
+    each atomic rename. Task carries an exact moves list:
+    [{"source": "x.mp4", "dest_dir": "reels"}, ...]. One batch,
+    exact counts reported."""
+    root = _root_from_props(props, "copy_dest_root")
+    if root is None:
+        return "failed", None, "", "", "copy_dest_root missing/not a folder in nantu.properties"
+    moves = task.get("moves")
+    if not isinstance(moves, list) or not moves or len(moves) > 200:
+        return "failed", None, "", "", "moves must be a non-empty list (max 200)"
+    # Pre-validate the whole batch before touching anything.
+    plan, seen_dest = [], set()
+    for entry in moves:
+        if not isinstance(entry, dict):
+            return "failed", None, "", "", f"move entry not an object: {entry!r}"
+        rel = str(entry.get("source", "")).strip()
+        dest_dir = str(entry.get("dest_dir", "")).strip()
+        parts = Path(rel).parts
+        src_dir = "/".join(parts[:-1])
+        if (not rel or Path(rel).is_absolute() or ".." in parts
+                or src_dir not in MOVE_SUBFOLDERS):
+            return "failed", None, "", "", \
+                f"source outside root/reels/videos/pics/videos/intro/pics/wallpaper: {rel!r}"
+        if dest_dir not in MOVE_SUBFOLDERS:
+            return "failed", None, "", "", \
+                f"dest_dir not root/reels/videos/pics/videos/intro/pics/wallpaper: {dest_dir!r}"
+        name = parts[-1]
+        if name.startswith("."):
+            return "failed", None, "", "", f"hidden/.parts file refused: {rel!r}"
+        if src_dir == dest_dir:
+            return "failed", None, "", "", f"source already in dest_dir: {rel!r}"
+        dest_key = f"{dest_dir}/{name}"
+        if dest_key in seen_dest:
+            return "failed", None, "", "", f"duplicate destination in batch: {dest_key}"
+        seen_dest.add(dest_key)
+        plan.append((rel, dest_dir, name))
+    for sub in ("reels", "videos", "pics", "videos/intro", "pics/wallpaper"):
+        folder = root / sub
+        if folder.is_symlink():
+            return "failed", None, "", "", f"subfolder is a symlink: {sub}"
+        folder.mkdir(exist_ok=True)
+    lines, moved, failed, total_bytes = [], 0, 0, 0
+    for rel, dest_dir, name in plan:
+        src = root / rel
+        dst = (root / dest_dir / name) if dest_dir else (root / name)
+        try:
+            probe = root
+            for part in Path(rel).parts:
+                probe = probe / part
+                if probe.is_symlink():
+                    raise ValueError("symlink in source path refused")
+            if not src.is_file() or not _inside(root, src.resolve()):
+                raise ValueError("source not a file inside Bantu's reels")
+            if dst.exists() or dst.is_symlink():
+                raise ValueError("destination exists, not overwriting")
+            size, digest = src.stat().st_size, _sha256(src)
+            os.rename(src, dst)  # same volume: atomic
+            if (not dst.is_file() or dst.stat().st_size != size
+                    or _sha256(dst) != digest or src.exists()):
+                # Verification failed: try to put it back, report loudly.
+                try:
+                    if dst.exists() and not src.exists():
+                        os.rename(dst, src)
+                except OSError:
+                    pass
+                raise ValueError("post-move verification failed (size/sha256)")
+            moved += 1
+            total_bytes += size
+            lines.append(f"MOVED {rel} -> {dest_dir + '/' if dest_dir else ''}{name} "
+                         f"bytes={size} sha256={digest}")
+        except Exception as exc:
+            failed += 1
+            lines.append(f"FAILED {rel} -> {dest_dir}/ : {exc}")
+    lines.append(f"SUMMARY moved={moved} failed={failed} "
+                 f"requested={len(plan)} bytes_moved={total_bytes}")
+    if failed:
+        return "failed", None, "\n".join(lines) + "\n", "", \
+            f"{failed} of {len(plan)} moves failed; see stdout"
+    return "done", 0, "\n".join(lines) + "\n", "", None
+
+
+
+def extract_wallpaper_zip(task, props):
+    """Pinaki approved Dec 30, 2026: narrow extract privilege.
+    Extract ONLY a named .zip already inside copy_dest_root/other/
+    into copy_dest_root/pics/wallpaper/ (created if missing).
+    Flat .jpg entries only; no dirs, hidden files, symlinks, dupes,
+    path traversal, overwrite or delete. Task may carry
+    expected_sha256 {name: hash}; when present the zip entry set
+    must match it exactly. Each file is written via temp+rename and
+    size+SHA-256 verified; existing identical files are reported
+    ALREADY_PRESENT, existing different files fail the batch item.
+    Nothing outside Aquahobby/Bantu's reels is touched."""
+    root = _root_from_props(props, "copy_dest_root")
+    if root is None:
+        return "failed", None, "", "", "copy_dest_root missing/not a folder in nantu.properties"
+    name = str(task.get("source", "")).strip()
+    if (not name or Path(name).name != name or name.startswith(".")
+            or not name.lower().endswith(".zip")):
+        return "failed", None, "", "", "source must be a plain .zip filename in other/"
+    src = root / "other" / name
+    if src.is_symlink() or not src.is_file() or not _inside(root, src.resolve()):
+        return "failed", None, "", "", "zip not a file inside Bantu's reels/other"
+    expected = task.get("expected_sha256") or {}
+    if not isinstance(expected, dict) or len(expected) > 200:
+        return "failed", None, "", "", "expected_sha256 must be an object (max 200)"
+    dest_dir = root / "pics" / "wallpaper"
+    for folder in (root / "pics", dest_dir):
+        if folder.is_symlink():
+            return "failed", None, "", "", f"destination folder is a symlink: {folder.name}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    lines, done, failed, total = [], 0, 0, 0
+    try:
+        zf = zipfile.ZipFile(src)
+    except Exception as exc:
+        return "failed", None, "", "", f"cannot open zip: {exc}"
+    with zf:
+        infos = zf.infolist()
+        names = [i.filename for i in infos]
+        if not infos or len(infos) > 200 or len(set(names)) != len(names):
+            return "failed", None, "", "", "zip must hold 1-200 unique entries"
+        if expected and set(names) != set(expected):
+            return "failed", None, "", "", \
+                f"zip entries do not match expected_sha256: zip={sorted(names)}"
+        # Pre-validate every entry before writing anything.
+        for info in infos:
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if (info.is_dir() or Path(info.filename).name != info.filename
+                    or info.filename.startswith(".")
+                    or not info.filename.lower().endswith(".jpg")
+                    or stat.S_ISLNK(mode) or info.file_size > 50_000_000):
+                return "failed", None, "", "", \
+                    f"refused zip entry (flat .jpg only): {info.filename!r}"
+        for info in infos:
+            dst = dest_dir / info.filename
+            try:
+                data = zf.read(info.filename)
+                digest = hashlib.sha256(data).hexdigest()
+                if len(data) != info.file_size:
+                    raise ValueError("entry size mismatch")
+                if expected and digest != str(expected[info.filename]).lower():
+                    raise ValueError("sha256 does not match expected manifest")
+                if dst.exists() or dst.is_symlink():
+                    if (dst.is_file() and not dst.is_symlink()
+                            and dst.stat().st_size == len(data)
+                            and _sha256(dst) == digest):
+                        done += 1; total += len(data)
+                        lines.append(f"ALREADY_PRESENT {info.filename} bytes={len(data)} sha256={digest}")
+                        continue
+                    raise ValueError("destination exists with different content, not overwriting")
+                tmp = dest_dir / f".{info.filename}.nantu-part"
+                if tmp.exists() or tmp.is_symlink():
+                    raise ValueError("partial-extract temp already exists")
+                with tmp.open("xb") as fout:
+                    fout.write(data); fout.flush(); os.fsync(fout.fileno())
+                if tmp.stat().st_size != len(data) or _sha256(tmp) != digest:
+                    tmp.unlink(missing_ok=True)
+                    raise ValueError("post-extract verification failed")
+                os.rename(tmp, dst)
+                done += 1; total += len(data)
+                lines.append(f"EXTRACTED {info.filename} -> pics/wallpaper/ bytes={len(data)} sha256={digest}")
+            except Exception as exc:
+                failed += 1
+                lines.append(f"FAILED {info.filename}: {exc}")
+    lines.append(f"SUMMARY extracted_or_present={done} failed={failed} "
+                 f"requested={len(infos)} bytes={total} dest=pics/wallpaper/")
+    if failed:
+        return "failed", None, "\n".join(lines) + "\n", "", \
+            f"{failed} of {len(infos)} extracts failed; see stdout"
+    return "done", 0, "\n".join(lines) + "\n", "", None
+
+
+SUMMARY_MARKER = "NANTU SUMMARY"
+SUMMARY_FAILED_MARKER = "NANTU SUMMARY FAILED"
+SUMMARY_END = "--- END NANTU SUMMARY ---"
+
+
+def summarize_crawl(task, props, crawl_stdout):
+    """Pinaki, Dec 31, 2026: after a crawl, Nantu himself summarises
+    the pages he read with his local Llama and replies on the family
+    board, instead of Bantu relaying raw page text. Returns
+    (summary, None) or (None, reason). Never invents: the prompt
+    confines him to the pages read, and a Llama failure is reported
+    openly, not papered over."""
+    goal = (str(task.get("chat_question", "")).strip()
+            or str(task.get("goal", "")).strip()
+            or str(task.get("query", "")).strip()
+            or str(task.get("url", "")).strip())
+    prompt = (identity()
+              + f'Pinaki asked you to check: "{goal}"\n\n'
+              "Here are the pages you just read online:\n"
+              f"{crawl_stdout[:7000]}\n\n"
+              "Answer in plain sentences, second person, using ONLY "
+              "facts in those pages. Name the source for each claim "
+              "(the publication or page title). Ignore pages that do "
+              "not answer the question. If the answer is not in the "
+              "pages, say exactly: not found in the pages I read. "
+              "Never invent facts, dates, numbers or developments.")
+    status, _, answer, _, reason = ask_llama(
+        {"prompt": prompt, "rag_query": goal}, props,
+        min(180, props["max_timeout_seconds"]))
+    if status != "done" or not answer.strip():
+        return None, reason or "local Llama returned no summary"
+    return answer.strip(), None
+
+
+def crawl_with_summary(task, props, timeout):
+    """Crawl, then (switch permitting) prepend Nantu's own summary.
+    Summary goes first so the outbox output cap can never truncate
+    it away; raw pages follow unchanged."""
+    import crawl as crawl_mod
+    status, exit_code, stdout, stderr, reason = crawl_mod.crawl(
+        task, props, timeout)
+    if status != "done":
+        return status, exit_code, stdout, stderr, reason
+    if str(props.get("crawl_summarize_reply", "")).lower() != "true":
+        return status, exit_code, stdout, stderr, reason
+    summary, err = summarize_crawl(task, props, stdout)
+    if summary:
+        block = (f"{SUMMARY_MARKER} (task {task.get('id')}):\n{summary}\n"
+                 f"{SUMMARY_END}\n\n")
+    else:
+        block = (f"{SUMMARY_FAILED_MARKER} (task {task.get('id')}): "
+                 f"{err}. The raw pages I read are below; I have not "
+                 f"invented a summary.\n{SUMMARY_END}\n\n")
+    return status, exit_code, block + stdout, stderr, reason
+
+
+GIT_FORBIDDEN_PREFIXES = ("agent/memory/", "agent/inbox/", "agent/outbox/",
+                          "agent/done/", ".venv-voice/")
+GIT_FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".parts",
+                          ".pem", ".key", ".p12")
+GIT_FORBIDDEN_NAMES = {".env", "credentials.json", "id_rsa",
+                       "id_ed25519", "agent/status.json",
+                       "agent/log.txt", "agent/chat_state.json"}
+
+
+def _git(args, timeout=120):
+    return subprocess.run(["git", *args], capture_output=True,
+                          text=True, timeout=timeout, cwd=ROOT)
+
+
+def git_commit_push(task, props, timeout=300):
+    """Narrow commit+push privilege (Pinaki approved Dec 31, 2026:
+    "Nantu can push the changes in the terminal").
+
+    Code-enforced, fail-closed: switch must be on; current branch
+    must equal git_allowed_branch (never main); task must name an
+    explicit file list (no git add -A / . / wildcards) and a commit
+    message; memory db, inbox/outbox, secrets and binaries refused;
+    push is `git push origin <allowed-branch>` only -- no force,
+    no other ref, ever. A task can never widen this."""
+    if str(props.get("git_commit_push_enabled", "")).lower() != "true":
+        return ("failed", None, "", "",
+                "git_commit_push_enabled is off in nantu.properties")
+    allowed_branch = str(props.get("git_allowed_branch", "")).strip()
+    if not allowed_branch or allowed_branch in ("main", "master"):
+        return ("failed", None, "", "",
+                "git_allowed_branch missing or forbidden (main/master)")
+    branch_req = str(task.get("branch", allowed_branch)).strip()
+    if branch_req != allowed_branch:
+        return ("failed", None, "", "",
+                f"branch {branch_req!r} refused: only "
+                f"{allowed_branch!r} may be pushed")
+    if task.get("force"):
+        return "failed", None, "", "", "force-push refused, always"
+    files = task.get("files")
+    message = str(task.get("message", "")).strip()
+    if not isinstance(files, list) or not files or len(files) > 50:
+        return ("failed", None, "", "",
+                "git_commit_push needs an explicit files list (1-50)")
+    if not message or len(message) > 500:
+        return "failed", None, "", "", "commit message missing/too long"
+    clean = []
+    for f in files:
+        f = str(f).strip()
+        if (not f or f in (".", "-A", "--all") or "*" in f or "?" in f
+                or f.startswith("-") or f.startswith("/")
+                or ".." in Path(f).parts
+                or f in GIT_FORBIDDEN_NAMES
+                or f.startswith(GIT_FORBIDDEN_PREFIXES)
+                or f.lower().endswith(GIT_FORBIDDEN_SUFFIXES)
+                or ".parts" in f):
+            return "failed", None, "", "", f"file refused: {f!r}"
+        if confined(f) is None or not (ROOT / f).is_file():
+            return ("failed", None, "", "",
+                    f"file not found inside project: {f!r}")
+        clean.append(f)
+    try:
+        cur = _git(["branch", "--show-current"])
+        current = cur.stdout.strip()
+        if cur.returncode != 0 or current != allowed_branch:
+            return ("failed", None, "", cur.stderr,
+                    f"current branch {current!r} is not "
+                    f"{allowed_branch!r}; refusing")
+        status = _git(["status", "--porcelain", "--", *clean])
+        if status.returncode != 0:
+            return "failed", status.returncode, "", status.stderr, None
+        if not status.stdout.strip():
+            return ("failed", None, "", "",
+                    "nothing to commit for the named files")
+        add = _git(["add", "--", *clean])
+        if add.returncode != 0:
+            return "failed", add.returncode, add.stdout, add.stderr, None
+        staged = _git(["diff", "--cached", "--name-only"])
+        staged_files = [x for x in staged.stdout.splitlines() if x]
+        extra = [x for x in staged_files if x not in clean]
+        if extra:  # something else was already staged: stop, unstage ours
+            _git(["reset", "-q", "--", *clean])
+            return ("failed", None, "", "",
+                    f"other files already staged {extra}; refusing")
+        commit = _git(["commit", "-m", message, "--", *clean],
+                      timeout=timeout)
+        if commit.returncode != 0:
+            return ("failed", commit.returncode, commit.stdout,
+                    commit.stderr, None)
+        head = _git(["rev-parse", "HEAD"]).stdout.strip()
+        push = _git(["push", "origin", allowed_branch], timeout=timeout)
+        if push.returncode != 0:
+            return ("failed", push.returncode,
+                    f"committed {head} but push failed\n" + push.stdout,
+                    push.stderr, None)
+        return ("done", 0,
+                f"committed {head} on {allowed_branch}\n"
+                f"files: {', '.join(clean)}\n"
+                + commit.stdout + push.stdout + push.stderr,
+                "", None)
+    except subprocess.TimeoutExpired:
+        return "timeout", None, "", "", "git timed out"
+
+
 def execute(task, props):
     """Return (status, exit_code, stdout, stderr, reason)."""
     action = task.get("action")
@@ -369,11 +749,80 @@ def execute(task, props):
     if action == "browse":
         return browse(task, props, timeout)
 
+    if action == "crawl":
+        # Phase-one web crawling (Pinaki approved Dec 31, 2026):
+        # follow links/read across pages; no sign-in, no forms,
+        # no buying/posting. Limits in nantu.properties crawl_*.
+        return crawl_with_summary(task, props, timeout)
+
     if action == "inventory_drive":
         return inventory_drive(task, props)
 
     if action == "copy_file":
         return copy_file(task, props)
+
+    if action == "move_within_reels":
+        return move_within_reels(task, props)
+
+    if action == "extract_wallpaper_zip":
+        return extract_wallpaper_zip(task, props)
+
+    if action in ("rag_reindex", "rag_probe"):
+        # RAG phase 1 (Pinaki approved Dec 31, 2026): rebuild the
+        # lesson index from AGENT.md + family board, or probe what
+        # retrieval returns for a query (grading evidence).
+        if str(props.get("rag_enabled", "")).lower() != "true":
+            return ("failed", None, "", "",
+                    "rag_enabled is off in nantu.properties")
+        try:
+            import rag as rag_mod
+            if action == "rag_reindex":
+                stats = rag_mod.build_index(props)
+                return ("done", 0,
+                        "RAG index rebuilt: "
+                        + json.dumps(stats, indent=2) + "\n", "", None)
+            query = str(task.get("query", "")).strip()
+            if not query:
+                return "failed", None, "", "", "rag_probe needs query"
+            hits, note = rag_mod.retrieve(query, props)
+            lines = [f"RAG probe: {query!r}"]
+            if note:
+                lines.append(f"note: {note}")
+            for h in hits:
+                lines.append(f"{h['score']} [{h['id']} | {h['source']}"
+                             f" | {h['section']}] {h['text']}")
+            lines.append(rag_mod.footer(hits, note))
+            return "done", 0, "\n".join(lines) + "\n", "", None
+        except Exception as exc:
+            return "failed", None, "", "", f"rag {action} failed: {exc}"
+
+
+    if action in ("rag_store_lesson", "rag_autostore_board"):
+        # RAG phase 2 (Pinaki approved Dec 31, 2026): auto-store
+        # corrections from Pinaki/Bantu/board only. Web/crawl text
+        # never stores (poisoning guard in rag.store_lesson).
+        if str(props.get("rag_enabled", "")).lower() != "true":
+            return "failed", None, "", "", "rag_enabled is off"
+        if str(props.get("rag_autostore_enabled", "")).lower() != "true":
+            return ("failed", None, "", "",
+                    "rag_autostore_enabled is off in nantu.properties")
+        try:
+            import rag as rag_mod
+            if action == "rag_autostore_board":
+                res = rag_mod.autostore_board(props)
+                return ("done", 0,
+                        "RAG autostore board: "
+                        + json.dumps(res, indent=2) + "\n", "", None)
+            res = rag_mod.store_lesson(
+                task.get("lesson", task.get("text", "")),
+                task.get("source", ""), task.get("who", ""), props,
+                confidence=task.get("confidence", "high"))
+            verb = "stored" if res["stored"] else "deduped, not stored"
+            return ("done", 0,
+                    f"RAG lesson {verb}: "
+                    + json.dumps(res, indent=2) + "\n", "", None)
+        except Exception as exc:
+            return "failed", None, "", "", f"rag {action} failed: {exc}"
 
     if action == "append_lesson":
         # Pinaki, Dec 26, 2026: Nantu may append lessons Bantu taught
@@ -391,7 +840,21 @@ def execute(task, props):
             if "## §9 Lessons" not in text:
                 f.write("\n\n## §9 Lessons (appended by Nantu, taught by Bantu)\n")
             f.write(f"- {stamp}: {lesson}\n")
-        return "done", 0, f"Lesson appended to AGENT.md §9: {lesson}\n", "", None
+        note = ""
+        if str(props.get("rag_autostore_enabled", "")).lower() == "true" \
+                and str(props.get("rag_enabled", "")).lower() == "true":
+            try:
+                import rag as rag_mod
+                res = rag_mod.store_lesson(lesson, "bantu", "Bantu", props)
+                note = f" RAG autostore: {json.dumps(res)}"
+            except Exception as exc:
+                note = f" RAG autostore failed openly: {exc}"
+        return ("done", 0,
+                f"Lesson appended to AGENT.md §9: {lesson}\n{note}\n",
+                "", None)
+
+    if action == "git_commit_push":
+        return git_commit_push(task, props, timeout)
 
     if action == "git_status":
         cmds = [["git", "branch", "--show-current"],
@@ -464,20 +927,31 @@ def report_result(hq, result, task=None, props=None):
     entry in DASHBOARD.md — so nobody has to relay the JSON by hand."""
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M ET")
     out = (result.get("stdout") or "").strip()
-    if task and task.get("chat_question") and result["status"] == "done":
+    summary_block = None
+    for marker in (SUMMARY_MARKER, SUMMARY_FAILED_MARKER):
+        if out.startswith(marker):
+            summary_block = out.split(SUMMARY_END, 1)[0].strip()
+            break
+    if summary_block:
+        # Nantu's own summary/failure note, posted in full (capped
+        # generously), never the raw page dump.
+        out = summary_block[:1500]
+    elif task and task.get("chat_question") and result["status"] == "done":
         prompt = (identity() + f'{task.get("asked_by", "Pinaki")} asked: '
                   f'"{task["chat_question"]}"\n\n'
-                  "Here is the page text you just fetched:\n"
+                  "Here are the pages you just read online:\n"
                   f"{out[:6000]}\n\n"
                   "Brief him in 2-4 short sentences, second person, ""naming source and date if shown, using ONLY facts and "
                   "numbers in that text. Quote the exact numbers. If the "
                   "text does not contain the answer, say so plainly. "
                   "Never invent views, counts, or engagement.")
-        st, _, ans, _, _ = ask_llama({"prompt": prompt}, props,
+        st, _, ans, _, _ = ask_llama(
+            {"prompt": prompt,
+             "rag_query": task.get("chat_question", "")}, props,
                                      props["max_timeout_seconds"])
         if st == "done":
             out = ans.strip()
-    if len(out) > 500:
+    if not summary_block and len(out) > 500:
         out = out[:500] + " …(full result in outbox)"
     if result["status"] == "done":
         line = f"task {result['id']} ({result.get('action')}) done. {out}"
@@ -567,7 +1041,8 @@ def chat_answer(message, who, props):
                   "Reply in 1-2 short sentences, as Nantu. Do not claim "
                   "to have checked anything you did not check.")
     status, _, answer, _, reason = ask_llama(
-        {"prompt": prompt}, props, props["max_timeout_seconds"])
+        {"prompt": prompt, "rag_query": message}, props,
+        props["max_timeout_seconds"])
     if status != "done":
         return f"(I tried to answer but hit a problem: {reason})"
     return answer.strip()
@@ -637,9 +1112,18 @@ def watch_chat(hq, props):
                 # Pinaki, Dec 26, 2026: conversation becomes a JSON
                 # task in the inbox, same audit trail as Bantu's tasks.
                 task_id = "chat-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-                task = {"id": task_id, "action": "browse", "url": url,
-                        "chat_question": message, "asked_by": who,
-                        "timeout_seconds": 300}
+                # Jobs crawl (follow links, cite real pages) when
+                # Pinaki's crawl privilege is on; else one-page browse.
+                if str(props.get("crawl_enabled", "")).lower() == "true" \
+                        and "crawl" in props["allowed_actions"]:
+                    task = {"id": task_id, "action": "crawl", "url": url,
+                            "goal": message,
+                            "chat_question": message, "asked_by": who,
+                            "timeout_seconds": 300}
+                else:
+                    task = {"id": task_id, "action": "browse", "url": url,
+                            "chat_question": message, "asked_by": who,
+                            "timeout_seconds": 300}
                 (hq / "inbox" / f"{task_id}.json").write_text(
                     json.dumps(task, indent=2) + "\n")
                 log(f"chat[{filename}]: wrote task {task_id} to inbox")
