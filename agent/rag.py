@@ -214,8 +214,29 @@ def build_index(props, agent_md=None, board=None, db_path=None,
     if board.is_file():
         board_chunks, excluded = chunk_board(board.read_text())
     chunks += board_chunks
+    # Phase 2: a rebuild must never lose auto-stored corrections.
+    preserved = []
+    if db_path.is_file():
+        try:
+            _con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            preserved = [{"text": t, "source": "autostore",
+                          "section": sec, "date": d, "teacher": te}
+                         for t, sec, d, te in _con.execute(
+                             "SELECT text, section, date, teacher"
+                             " FROM chunks WHERE source='autostore'")]
+            _con.close()
+        except Exception:
+            preserved = []
+    seen = {lesson_hash(c["text"]) if "lesson_hash" in globals()
+            else c["text"] for c in chunks}
+    for c in preserved:
+        key = lesson_hash(c["text"]) if "lesson_hash" in globals() else c["text"]
+        if key not in seen:
+            chunks.append(c)
     for i, c in enumerate(chunks, 1):
-        c["id"] = f"{'agent' if c['source'] == 'AGENT.md' else 'board'}-{i:04d}"
+        c["id"] = (f"lesson-{lesson_hash(c['text'])[:8]}"
+                   if c["source"] == "autostore" and "lesson_hash" in globals()
+                   else f"{'agent' if c['source'] == 'AGENT.md' else 'board'}-{i:04d}")
     texts = [f"{c['section']}: {c['text']}" for c in chunks]
     mode, vectors, dims, idf = None, None, None, None
     try:
@@ -234,16 +255,18 @@ def build_index(props, agent_md=None, board=None, db_path=None,
     con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     con.execute("CREATE TABLE chunks (id TEXT PRIMARY KEY, source TEXT,"
                 " section TEXT, date TEXT, teacher TEXT, text TEXT,"
-                " vector TEXT)")
+                " vector TEXT, hash TEXT, confidence TEXT,"
+                " stored_at TEXT)")
     if vec0:
         con.execute(f"CREATE VIRTUAL TABLE vec_chunks USING "
                     f"vec0(embedding float[{dims}])")
     for rowid, (c, v) in enumerate(zip(chunks, vectors), 1):
-        con.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (c["id"], c["source"], c["section"], c["date"],
-                     c["teacher"], c["text"],
-                     json.dumps(v) if mode.startswith("ollama:")
-                     else json.dumps(v)))
+                     c["teacher"], c["text"], json.dumps(v),
+                     lesson_hash(c["text"])
+                     if "lesson_hash" in globals() else None,
+                     None, None))
         if vec0:
             con.execute("INSERT INTO vec_chunks(rowid, embedding)"
                         " VALUES (?,?)", (rowid, json.dumps(v)))
@@ -328,3 +351,138 @@ def footer(hits, note=None):
     if note:
         return f"RAG lessons used: none ({note})"
     return "RAG lessons used: none above threshold"
+
+
+# --- RAG phase 2: auto-store corrections (Pinaki Dec 31, 2026) ---
+# New lessons from Pinaki/Bantu/board ONLY, embedded + inserted
+# incrementally (no full rebuild), deduped by hash and near-
+# duplicate similarity. Web/crawl text NEVER auto-stores: that is
+# the poisoning guard. Nantu never invents a lesson from his own
+# failure alone; correction text must be supplied by Pinaki/Bantu.
+import hashlib as _hashlib
+
+AUTOSTORE_SOURCES = {"pinaki", "bantu", "board"}
+NEAR_DUP_SCORE = 0.95
+
+
+def lesson_hash(text):
+    norm = re.sub(r"\s+", " ", str(text).strip().lower())
+    return _hashlib.sha256(norm.encode()).hexdigest()
+
+
+def _ensure_columns(con):
+    cols = {r[1] for r in con.execute("PRAGMA table_info(chunks)")}
+    for col in ("hash", "confidence", "stored_at"):
+        if col not in cols:
+            con.execute(f"ALTER TABLE chunks ADD COLUMN {col} TEXT")
+
+
+def _load_db(db_path):
+    con = sqlite3.connect(db_path)
+    _ensure_columns(con)
+    meta = {k: json.loads(v) for k, v in
+            con.execute("SELECT key, value FROM meta")}
+    rows = con.execute(
+        "SELECT id, source, section, date, teacher, text, vector, hash"
+        " FROM chunks").fetchall()
+    return con, meta, rows
+
+
+def _vector_for(text, meta, props, embed_fn=None):
+    if str(meta.get("mode", "")).startswith("ollama:"):
+        return (embed_fn or embed_texts)([text], props)[0]
+    idf = meta.get("idf", {})
+    vec = {}
+    for tok in _tokens(text):
+        if tok in idf:
+            vec[tok] = vec.get(tok, 0) + 1
+    return {t: (1 + math.log(c)) * idf[t] for t, c in vec.items()}
+
+
+def _sim(a, b, meta):
+    if str(meta.get("mode", "")).startswith("ollama:"):
+        return cosine(a, b)
+    return _sparse_cosine(a, b)
+
+
+def store_lesson(text, source, who, props, confidence="high",
+                 db_path=None, embed_fn=None):
+    """Insert one supplied lesson. Returns dict with stored/deduped.
+
+    Poisoning guard: source/who must be pinaki/bantu/board; web,
+    crawl or unknown sources are refused openly."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    src = str(source or "").strip().lower()
+    who = str(who or "").strip()
+    if src not in AUTOSTORE_SOURCES or who.lower() not in (
+            "pinaki", "bantu"):
+        raise ValueError(
+            f"autostore refused: source={src!r} who={who!r}; only "
+            "Pinaki/Bantu/board lessons may auto-store, never "
+            "web/crawl text")
+    if len(text) < 20 or len(text) > 1600:
+        raise ValueError("lesson text must be 20-1600 chars")
+    db_path = Path(db_path or DB_PATH)
+    if not db_path.is_file():
+        raise RuntimeError("rag index not built yet; run rag_reindex")
+    h = lesson_hash(text)
+    con, meta, rows = _load_db(db_path)
+    try:
+        for r in rows:
+            if (r[7] or lesson_hash(r[5])) == h:
+                return {"stored": False, "deduped": True,
+                        "existing_id": r[0], "reason": "exact hash"}
+        vec = _vector_for(text, meta, props, embed_fn)
+        best_id, best = None, 0.0
+        for r in rows:
+            s = _sim(vec, json.loads(r[6]), meta)
+            if s > best:
+                best_id, best = r[0], s
+        if best > NEAR_DUP_SCORE:
+            return {"stored": False, "deduped": True,
+                    "existing_id": best_id,
+                    "reason": f"near-duplicate {round(best,3)}"}
+        cid = f"lesson-{h[:8]}"
+        today = datetime.now().astimezone().strftime("%Y-%m-%d")
+        con.execute(
+            "INSERT INTO chunks (id, source, section, date, teacher,"
+            " text, vector, hash, confidence, stored_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (cid, "autostore", f"{src} {today} {who}", today, who,
+             text, json.dumps(vec), h, str(confidence),
+             datetime.now(timezone.utc).astimezone()
+             .isoformat(timespec="seconds")))
+        total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('chunks',?)",
+                    (json.dumps(total),))
+        con.commit()
+        return {"stored": True, "deduped": False, "id": cid,
+                "chunks": total, "best_existing_score": round(best, 3)}
+    finally:
+        con.close()
+
+
+def autostore_board(props, board=None, db_path=None, embed_fn=None):
+    """Incrementally store lesson-like board entries not yet indexed.
+
+    Hash dedupe makes this 'since last index' without timestamps:
+    entries already in the db are skipped and reported."""
+    board = Path(board or (Path(props.get("drive_hq_path", ""))
+                           / "PINAKI-BANTU-NANTU.md"))
+    if not board.is_file():
+        raise RuntimeError(f"board not found: {board}")
+    chunks, excluded = chunk_board(board.read_text())
+    stored, deduped = [], 0
+    for c in chunks:
+        who = c.get("teacher") if c.get("teacher") in (
+            "Pinaki", "Bantu") else "Bantu"
+        res = store_lesson(c["text"], "board", who, props,
+                           confidence="board", db_path=db_path,
+                           embed_fn=embed_fn)
+        if res["stored"]:
+            stored.append(res["id"])
+        else:
+            deduped += 1
+    return {"board_lesson_chunks": len(chunks),
+            "board_excluded": excluded, "stored": stored,
+            "deduped": deduped}

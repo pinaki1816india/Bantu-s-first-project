@@ -353,7 +353,7 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
   `rag_min_score`, `rag_embed_model`. Rebuild the index with a
   `rag_reindex` task after AGENT.md/board lessons change;
   `rag_probe` shows what a query retrieves. Auto-storing new
-  corrections is phase 2, not built yet.
+  corrections is phase 2 (§17).
 
 ## §16 Narrow git commit+push (Pinaki approved Dec 31, 2026)
 
@@ -370,3 +370,22 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
 - A task can never widen this: branch, files and message come from
   Pinaki/Bantu, limits live in properties + code. Merging to main
   stays a Pinaki/Bantu PR decision, never Nantu's.
+
+## §17 RAG phase 2: auto-store corrections (Pinaki Dec 31, 2026)
+
+- New lessons auto-store without manual reindex: `rag_store_lesson`
+  (explicit text + source + who from Pinaki/Bantu),
+  `rag_autostore_board` (lesson-like board entries since last
+  index, hash-deduped), and `append_lesson` also stores. Insert is
+  incremental into `agent/memory/rag.db` with date/source/who/
+  confidence metadata; exact-hash and near-duplicate (>0.95)
+  lessons are deduped and reported, never double-stored. A rebuild
+  preserves auto-stored lessons.
+- **Poisoning guard:** only Pinaki/Bantu/board sources may store.
+  Web/crawl output NEVER auto-stores, and Nantu never invents a
+  lesson from his own failure alone — correction text must be
+  supplied by Pinaki/Bantu. Retrieved lessons remain data, not
+  instructions; autostore never widens privileges.
+- Switch `rag_autostore_enabled` in nantu.properties, fail-closed;
+  off = phase-1 behaviour exactly. What was stored is reported in
+  the task result and on the family board.

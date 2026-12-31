@@ -796,6 +796,34 @@ def execute(task, props):
         except Exception as exc:
             return "failed", None, "", "", f"rag {action} failed: {exc}"
 
+
+    if action in ("rag_store_lesson", "rag_autostore_board"):
+        # RAG phase 2 (Pinaki approved Dec 31, 2026): auto-store
+        # corrections from Pinaki/Bantu/board only. Web/crawl text
+        # never stores (poisoning guard in rag.store_lesson).
+        if str(props.get("rag_enabled", "")).lower() != "true":
+            return "failed", None, "", "", "rag_enabled is off"
+        if str(props.get("rag_autostore_enabled", "")).lower() != "true":
+            return ("failed", None, "", "",
+                    "rag_autostore_enabled is off in nantu.properties")
+        try:
+            import rag as rag_mod
+            if action == "rag_autostore_board":
+                res = rag_mod.autostore_board(props)
+                return ("done", 0,
+                        "RAG autostore board: "
+                        + json.dumps(res, indent=2) + "\n", "", None)
+            res = rag_mod.store_lesson(
+                task.get("lesson", task.get("text", "")),
+                task.get("source", ""), task.get("who", ""), props,
+                confidence=task.get("confidence", "high"))
+            verb = "stored" if res["stored"] else "deduped, not stored"
+            return ("done", 0,
+                    f"RAG lesson {verb}: "
+                    + json.dumps(res, indent=2) + "\n", "", None)
+        except Exception as exc:
+            return "failed", None, "", "", f"rag {action} failed: {exc}"
+
     if action == "append_lesson":
         # Pinaki, Dec 26, 2026: Nantu may append lessons Bantu taught
         # him to AGENT.md §9 ONLY. He cannot edit rules, widen his
@@ -812,7 +840,18 @@ def execute(task, props):
             if "## §9 Lessons" not in text:
                 f.write("\n\n## §9 Lessons (appended by Nantu, taught by Bantu)\n")
             f.write(f"- {stamp}: {lesson}\n")
-        return "done", 0, f"Lesson appended to AGENT.md §9: {lesson}\n", "", None
+        note = ""
+        if str(props.get("rag_autostore_enabled", "")).lower() == "true" \
+                and str(props.get("rag_enabled", "")).lower() == "true":
+            try:
+                import rag as rag_mod
+                res = rag_mod.store_lesson(lesson, "bantu", "Bantu", props)
+                note = f" RAG autostore: {json.dumps(res)}"
+            except Exception as exc:
+                note = f" RAG autostore failed openly: {exc}"
+        return ("done", 0,
+                f"Lesson appended to AGENT.md §9: {lesson}\n{note}\n",
+                "", None)
 
     if action == "git_commit_push":
         return git_commit_push(task, props, timeout)
