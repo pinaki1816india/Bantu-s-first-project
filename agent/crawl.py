@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Phase-one web crawling for Nantu (Pinaki approved Dec 31, 2026).
+"""Web crawling for Nantu (Pinaki approved Dec 31, 2026).
+
+Brain-guided phase (Pinaki Dec 31, 2026): when the runner supplies
+a decide() callback, Llama oversees the crawl -- code shows only
+numbered, guardrail-filtered candidate links plus a page snippet
+(and, via the runner, past crawl experiences retrieved from RAG),
+Llama chooses open/search-again/stop, code validates and executes.
+Login/checkout/action links are never shown. A nonsense choice
+falls back to deterministic scoring, openly noted in the trace.
 
 Read-only multi-page crawling with Playwright: open a starting page
 (or a search page built from a query), read it, follow relevant
@@ -307,13 +315,172 @@ def crawl_pages(start_url, goal, props, settings, fetch, deadline,
     return pages, notes
 
 
-def format_result(goal, start_url, pages, notes):
+def candidate_links(links, goal, start_host, from_search, props, seen,
+                    limit=8):
+    """Safe, numbered candidates for the brain: same guardrail
+    filter as choose_links, wider list, deterministic order.
+    Rejected links (login/action/download) are NEVER shown."""
+    return choose_links(links, goal, start_host, from_search,
+                        max(1, min(10, limit)), props, seen)
+
+
+def _fetch_page(fetch, url, props, notes):
+    clean, err = validate_url(url, props)
+    if err:
+        notes.append(f"refused {url} — {err}")
+        return None
+    try:
+        got = fetch(clean)
+    except Exception as exc:
+        notes.append(f"could not read {clean} — {exc}")
+        return None
+    final_url = str(got.get("url") or clean)
+    _, ferr = validate_url(final_url, props)
+    if ferr or got.get("has_password"):
+        notes.append(f"refused {final_url} — sign-in wall "
+                     "(phase one: no sign-in); page not read")
+        return None
+    title = str(got.get("title", "")).strip()
+    text = re.sub(r"\n{3,}", "\n\n", str(got.get("text", "")).strip())
+    blocked = looks_blocked(got.get("status"), title, text)
+    if blocked:
+        notes.append(f"blocked at {final_url} — {blocked}; "
+                     "content not read, not guessed")
+        return None
+    if not text:
+        notes.append(f"no readable text at {final_url}")
+        return None
+    return {"url": final_url, "title": title, "text": text,
+            "links": got.get("links") or []}
+
+
+def crawl_pages_brain(start_url, goal, props, settings, fetch, deadline,
+                      decide, from_search=False, sleep=time.sleep,
+                      trace=None):
+    """Brain-guided crawl (Pinaki Dec 31, 2026). decide(state) ->
+    {"action": "open", "link": n} | {"action": "search",
+    "query": q} | {"action": "stop"} | None. Code validates every
+    choice; invalid/nonsense -> deterministic fallback (best scored
+    candidate), noted in trace. Page/depth limits unchanged."""
+    pages, notes = [], []
+    trace = trace if trace is not None else []
+    seen = {start_url}
+    start_host = urlparse(start_url).hostname or ""
+    url, depth, search_page = start_url, 0, from_search
+    steps = 0
+    searches = 0
+    pending = []
+    max_steps = settings["max_pages"] * 2 + 2
+    while len(pages) < settings["max_pages"] and steps <= max_steps:
+        if time.time() > deadline:
+            notes.append("stopped: time limit reached")
+            break
+        got = _fetch_page(fetch, url, props, notes)
+        if got is None:
+            trace.append(f"unreadable: {url}")
+            if pending and len(pages) < settings["max_pages"]:
+                nxt = pending.pop(0)
+                trace.append(f"trying next candidate: {nxt['href']}")
+                url = nxt["href"]
+                seen.add(url)
+                continue
+            break
+        seen.add(got["url"])
+        pages.append({"url": got["url"], "title": got["title"],
+                      "depth": depth,
+                      "text": got["text"][:settings["page_chars"]]})
+        trace.append(f"read depth={depth} {got['url']} "
+                     f"title={got['title'][:80]!r}")
+        steps += 1
+        if len(pages) >= settings["max_pages"] \
+                or depth >= settings["max_depth"]:
+            break
+        cands = candidate_links(got["links"], goal, start_host,
+                                search_page and depth == 0, props, seen)
+        if not cands:
+            trace.append("no safe candidate links; stopping")
+            break
+        state = {"goal": goal, "url": got["url"], "title": got["title"],
+                 "snippet": got["text"][:1200],
+                 "links": [{"n": i + 1, "text": c["text"][:120],
+                            "href": c["href"], "score": c["score"]}
+                           for i, c in enumerate(cands)],
+                 "pages_read": len(pages),
+                 "history": [pg["url"] for pg in pages]}
+        choice = None
+        try:
+            choice = decide(state)
+        except Exception as exc:
+            trace.append(f"brain decide failed ({exc}); fallback")
+        action = str((choice or {}).get("action", "")).lower()
+        if action == "stop":
+            trace.append("brain chose stop (enough read)")
+            break
+        if action == "search":
+            q = str(choice.get("query", "")).strip()[:200]
+            if cands and cands[0]["score"] >= 8:
+                trace.append("brain search-again refused (relevant "
+                             "article links exist); fallback opens best")
+            elif searches >= 1:
+                # Live test Dec 31: 3B looped search-again 4x and
+                # never opened an article. One re-search max; after
+                # that code opens the best candidate instead.
+                trace.append("brain search-again refused (already "
+                             "used once); deterministic fallback")
+            elif q:
+                searches += 1
+                url = search_url(q, news=wants_news(q, goal))
+                depth, search_page = 0, True
+                seen.add(url)
+                trace.append(f"brain chose search-again: {q!r}")
+                if settings["delay_seconds"]:
+                    sleep(settings["delay_seconds"])
+                continue
+            else:
+                trace.append("brain search choice empty; fallback")
+        elif action == "open":
+            try:
+                n = int(choice.get("link"))
+            except (TypeError, ValueError):
+                n = 0
+            if 1 <= n <= len(cands):
+                picked = cands[n - 1]
+                trace.append(
+                    f"brain chose link {n} (score {picked['score']}): "
+                    f"{picked['text'][:80]!r} -> {picked['href']}")
+                url, depth = picked["href"], depth + 1
+                pending = [c for c in cands if c is not picked]
+                seen.add(url)
+                if settings["delay_seconds"]:
+                    sleep(settings["delay_seconds"])
+                continue
+            trace.append(f"brain link choice {choice.get('link')!r} "
+                         "invalid; deterministic fallback")
+        else:
+            trace.append(f"brain choice {choice!r} unusable; "
+                         "deterministic fallback")
+        picked = cands[0]
+        pending = cands[1:]
+        trace.append(f"fallback opened best scored link: "
+                     f"{picked['text'][:80]!r} -> {picked['href']}")
+        url, depth = picked["href"], depth + 1
+        seen.add(url)
+        if settings["delay_seconds"]:
+            sleep(settings["delay_seconds"])
+    return pages, notes
+
+
+def format_result(goal, start_url, pages, notes, trace=None):
     lines = [f"CRAWL GOAL: {goal}", f"START: {start_url}",
              f"PAGES READ: {len(pages)}", ""]
     for i, page in enumerate(pages, 1):
         lines += [f"--- PAGE {i} (depth {page['depth']}) ---",
                   f"TITLE: {page['title']}", f"URL: {page['url']}",
                   "", page["text"], ""]
+    if trace:
+        lines.append("BRAIN TRACE (Llama choices, code-validated):")
+        lines += [f"- {t}" for t in trace]
+        lines.append("")
     if notes:
         lines.append("NOTES (refused/blocked/unread — never guessed):")
         lines += [f"- {note}" for note in notes]
@@ -343,7 +510,7 @@ def _playwright_fetch_factory(page, per_page_timeout_ms):
     return fetch
 
 
-def crawl(task, props, timeout):
+def crawl(task, props, timeout, decide=None, trace_out=None):
     """Runner entry point. Task fields: url OR query (+news=true),
     goal (what to look for; defaults to query), max_pages/max_depth
     (may only narrow the properties limits), timeout_seconds."""
@@ -392,13 +559,27 @@ def crawl(task, props, timeout):
             page = context.new_page()
             fetch = _playwright_fetch_factory(
                 page, per_page_timeout_ms=20_000)
-            pages, notes = crawl_pages(
-                clean, goal, props, settings, fetch, deadline,
-                from_search=from_search)
+            trace = []
+            if decide is not None:
+                pages, notes = crawl_pages_brain(
+                    clean, goal, props, settings, fetch, deadline,
+                    decide, from_search=from_search, trace=trace)
+            else:
+                pages, notes = crawl_pages(
+                    clean, goal, props, settings, fetch, deadline,
+                    from_search=from_search)
+            if trace_out is not None:
+                trace_out.update({"trace": trace, "goal": goal,
+                                  "start_url": clean,
+                                  "pages": [{"url": pg["url"],
+                                             "title": pg["title"]}
+                                            for pg in pages],
+                                  "notes": notes})
             browser.close()
     except Exception as exc:
         return "failed", None, "", "", f"crawl failed: {exc}"
-    out = format_result(goal, clean, pages, notes)
+    out = format_result(goal, clean, pages, notes,
+                        trace=trace if decide is not None else None)
     if not pages:
         return ("failed", None, out, "",
                 "crawl read no pages (see NOTES); nothing invented")

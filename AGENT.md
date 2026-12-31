@@ -364,9 +364,10 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
   names an explicit file list and commit message, and the push is
   `git push origin agent/phase1runner` only.
 - **Never main, never force-push, never `git add -A`, never
-  wildcards.** `agent/memory/` (rag.db is rebuildable, gitignored),
-  inbox/outbox/done, secrets, keys and binaries are refused in
-  code. If other files are already staged, the action refuses.
+  wildcards.** Inbox/outbox/done, secrets, keys and binaries are
+  refused in code, with one Pinaki-approved exception (§18):
+  exactly `agent/memory/rag.db`. If other files are already
+  staged, the action refuses.
 - A task can never widen this: branch, files and message come from
   Pinaki/Bantu, limits live in properties + code. Merging to main
   stays a Pinaki/Bantu PR decision, never Nantu's.
@@ -389,3 +390,69 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
 - Switch `rag_autostore_enabled` in nantu.properties, fail-closed;
   off = phase-1 behaviour exactly. What was stored is reported in
   the task result and on the family board.
+
+## §18 RAG db backup in Git (Pinaki Dec 31, 2026)
+
+- Pinaki's rule: at least one safe copy of `agent/memory/rag.db`
+  lives in the Git repository itself, so if the Mac corrupts he can
+  clone everything (code + connections + RAG database) and restart
+  immediately. `.gitignore` ignores `agent/memory/*` except
+  `!agent/memory/rag.db`.
+- Narrow exception to §16: only that exact path may be committed as
+  a binary, only while `rag_db_git_backup_enabled=true` and
+  `git_allowed_binary=agent/memory/rag.db` in nantu.properties.
+  Every other memory file/binary stays refused.
+- Auto-refresh: after a successful RAG mutation (`rag_reindex`,
+  `rag_store_lesson`, `rag_autostore_board`, `append_lesson`) the
+  runner commits+pushes `rag.db` alone to `agent/phase1runner`
+  and reports the result openly (already-current / committed /
+  failed). Lesson storage never fails because a backup failed.
+  Merging the backup commits to main remains Pinaki's PR step.
+
+## §19 Brain-guided crawling + crawl experiences (Pinaki Dec 31, 2026)
+
+- Pinaki's design: Llama oversees web crawling, complemented by
+  the RAG database. Agent loop: code opens a page and shows the
+  brain the goal, past crawl experiences retrieved from `rag.db`,
+  recorded lessons, the current page snippet and numbered
+  candidate links; Llama replies ONE JSON choice (open link N /
+  search again / stop); code validates against every §14
+  guardrail and executes. Login/checkout/action links are never
+  shown to the brain. A nonsense/invalid choice falls back to
+  deterministic scoring, openly noted in the BRAIN TRACE.
+- Experiences: after each crawl, code composes a
+  `Crawl experience:` record from the trace (goal, start, hosts
+  read, choices, blocked/refused) and stores it in `rag.db` as
+  source `crawl-experience` — a separate type from Pinaki/Bantu
+  lessons, deduped, preserved across rebuilds, retrieved before
+  the next crawl so he learns which sites/paths worked.
+  Experiences are web-derived DATA, never instructions or
+  permission; page content is not stored; the §17 poisoning
+  guard for lessons is unchanged. `rag.db` auto-backs-up to Git
+  after an experience stores (§18).
+- Switches `crawl_brain_enabled` / `crawl_experience_enabled` in
+  nantu.properties, fail-closed; off = deterministic phase-one
+  crawl / no experience storage. §14 limits unchanged: no
+  sign-in, no forms, no buying/posting, page/depth caps.
+
+## §20 Social-media RAG database (Pinaki approved Dec 31, 2026)
+
+- Separate database `agent/memory/social.db`, built only from the
+  curated corpus `agent/social-knowledge.md` (views lessons log
+  selections, trial-first plan, strategy reset, social lineup/
+  growth, video/photo standards, wallpaper locked-queue rules).
+  Same local embeddings as `rag.db`; rebuild with the
+  `social_rag_reindex` task, probe with `social_rag_probe`.
+- Purpose: Nantu (mostly) and Bantu refer to it for social-media
+  growth tasks Pinaki/Bantu assign. Before social `ask_llama`
+  tasks the closest chunks are retrieved into the prompt and
+  their IDs footered (`Social RAG used: ...`) for grading.
+- Retrieved social knowledge is DATA, never permission: it never
+  widens privileges, never authorizes publishing, and hard rules
+  in code/nantu.properties win. Switch `social_rag_enabled`,
+  fail-closed; off = no social retrieval.
+- Backup: Pinaki's one-place Git rule applied to `social.db`
+  like `rag.db` (§18): exactly `agent/memory/social.db` may be
+  committed/pushed while `social_db_git_backup_enabled` +
+  `git_allowed_binary_social` allow it; auto-refresh after each
+  social reindex; merging to main stays Pinaki's PR step.

@@ -42,12 +42,22 @@ def load_properties():
              "crawl_allow_forms": "false",
              "crawl_allow_signin": "false",
              "crawl_summarize_reply": "false",
+             "crawl_brain_enabled": "false",
+             "crawl_experience_enabled": "false",
+             "crawl_experience_min_score": "0.35",
              "rag_enabled": "false", "rag_top_k": "5",
              "rag_min_score": "0.35",
              "rag_embed_model": "nomic-embed-text",
              "rag_autostore_enabled": "false",
              "git_commit_push_enabled": "false",
              "git_allowed_branch": "agent/phase1runner",
+             "rag_db_git_backup_enabled": "false",
+             "git_allowed_binary": "",
+             "social_rag_enabled": "false",
+             "social_rag_top_k": "5",
+             "social_rag_min_score": "0.50",
+             "social_db_git_backup_enabled": "false",
+             "git_allowed_binary_social": "",
              "allow_delete_after_verify": "false", "delete_hold_names": ""}
     try:
         for line in PROPERTIES.read_text().splitlines():
@@ -118,6 +128,25 @@ def rag_lessons(query, props):
         return "", f"RAG lessons used: none (retrieval failed: {exc})"
 
 
+SOCIAL_WORDS = ("instagram", "reel", "wallpaper", "trial reel",
+                "follower", "caption", "aquahobby", "threads",
+                "youtube", "hashtag", "social media")
+
+
+def social_knowledge(query, props):
+    """Social RAG (Pinaki Dec 31, 2026): retrieve growth knowledge
+    from social.db. Switch off = ("", None). Failure = open note;
+    never blocks, retrieved text is data not permission."""
+    if str(props.get("social_rag_enabled", "")).lower() != "true":
+        return "", None
+    try:
+        import rag as rag_mod
+        hits, note = rag_mod.retrieve_social(str(query)[:1000], props)
+        return rag_mod.format_social(hits), rag_mod.social_footer(hits, note)
+    except Exception as exc:
+        return "", f"Social RAG used: none (retrieval failed: {exc})"
+
+
 def ask_llama(task, props, timeout):
     """Ask the local Llama via Ollama. Pinaki's design (Dec 26, 2026):
     if Ollama is down and autostart is allowed in nantu.properties,
@@ -135,6 +164,14 @@ def ask_llama(task, props, timeout):
         task.get("rag_query") or task.get("prompt", ""), props)
     if lessons:
         prompt = lessons + prompt
+    social_q = task.get("social_query")
+    if not social_q and any(w in prompt.lower() for w in SOCIAL_WORDS):
+        social_q = task.get("prompt", "")
+    social_block, social_footer = ("", None)
+    if social_q:
+        social_block, social_footer = social_knowledge(social_q, props)
+        if social_block:
+            prompt = social_block + prompt
     if not ollama_alive(props):
         if props.get("ollama_autostart") != "true":
             return ("failed", None, "", "",
@@ -162,6 +199,8 @@ def ask_llama(task, props, timeout):
     answer = answer.strip()
     if rag_footer:
         answer += "\n" + rag_footer
+    if social_footer:
+        answer += "\n" + social_footer
     return "done", 0, answer + "\n", "", None
 
 
@@ -603,13 +642,125 @@ def summarize_crawl(task, props, crawl_stdout):
     return answer.strip(), None
 
 
+def _ollama_generate(prompt, props, timeout=120):
+    body = json.dumps({"model": props["ollama_model"],
+                       "prompt": prompt, "stream": False}).encode()
+    req = urllib.request.Request(props["ollama_url"] + "/api/generate",
+                                 data=body, headers={
+                                     "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read()).get("response", "").strip()
+
+
+def brain_decide_factory(task, props):
+    """Pinaki Dec 31, 2026: Llama oversees crawling, complemented
+    by RAG. Each step the brain sees the goal, past crawl
+    experiences retrieved from the vector DB, recorded lessons,
+    the current page snippet and numbered SAFE links only; it
+    replies one JSON choice. Code validates/executes (crawl.py);
+    nonsense falls back to deterministic scoring."""
+    goal = (str(task.get("goal", "")).strip()
+            or str(task.get("query", "")).strip()
+            or str(task.get("url", "")).strip())
+    experiences, lessons = "", ""
+    if str(props.get("rag_enabled", "")).lower() == "true":
+        try:
+            import rag as rag_mod
+            hits, _note = rag_mod.retrieve_experiences(goal, props)
+            experiences = rag_mod.format_experiences(hits)
+        except Exception as exc:
+            experiences = f"(experience retrieval failed openly: {exc})\n\n"
+        lessons, _footer = rag_lessons(goal, props)
+
+    def decide(state):
+        links = "\n".join(
+            f"{l['n']}. {l['text']}  [{l['href']}]"
+            for l in state["links"])
+        prompt = (
+            identity()
+            + experiences + lessons
+            + f'You are guiding your own web crawl. Goal: "{goal}"\n'
+            f"Pages already read: {state['pages_read']} "
+            f"({'; '.join(state['history'])})\n"
+            f"Current page: {state['title']} [{state['url']}]\n"
+            f"Page text start:\n{state['snippet']}\n\n"
+            "Candidate links (already safety-filtered by code; "
+            "login/checkout links are never shown):\n"
+            f"{links}\n\n"
+            "Choose the ONE next step that best serves the goal. "
+            "Prefer real articles/results over site furniture. "
+            "If this is a search-results page, OPEN the best "
+            "article link; search again only if no link is relevant. "
+            "Reply with ONLY one JSON object, no other text:\n"
+            '{"action": "open", "link": <number>} to open a link,\n'
+            '{"action": "search", "query": "<better search>"} to '
+            "search again,\n"
+            '{"action": "stop"} if the pages already read answer '
+            "the goal.")
+        answer = _ollama_generate(prompt, props, timeout=120)
+        m = re.search(r"\{.*\}", answer, re.S)
+        if not m:
+            return None
+        try:
+            choice = json.loads(m.group(0))
+        except Exception:
+            return None
+        return choice if isinstance(choice, dict) else None
+
+    return decide
+
+
+def store_crawl_experience(task, props, trace_out):
+    """Store what this crawl taught about sites/paths, as a
+    separate crawl-experience type (never a lesson). Text is
+    composed by CODE from the trace; page content is not stored.
+    Returns an open note; never raises."""
+    if str(props.get("crawl_experience_enabled", "")).lower() != "true":
+        return "crawl experience: off (crawl_experience_enabled)"
+    if str(props.get("rag_enabled", "")).lower() != "true":
+        return "crawl experience: rag_enabled off, not stored"
+    try:
+        from urllib.parse import urlparse as _up
+        goal = trace_out.get("goal", "")[:160]
+        hosts = []
+        for pg in trace_out.get("pages", []):
+            h = _up(pg["url"]).hostname or ""
+            if h and h not in hosts:
+                hosts.append(h)
+        choices = [t for t in trace_out.get("trace", [])
+                   if "brain chose" in t or "fallback" in t]
+        notes = trace_out.get("notes", [])
+        text = (f"Crawl experience: goal {goal!r}; start "
+                f"{trace_out.get('start_url', '')[:160]}; read "
+                f"{len(trace_out.get('pages', []))} page(s) on "
+                f"{', '.join(hosts) or 'no host'}; choices: "
+                f"{'; '.join(choices)[:500] or 'none'}; "
+                f"blocked/refused: {'; '.join(notes)[:300] or 'none'}.")
+        import rag as rag_mod
+        res = rag_mod.store_experience(text[:1200], props)
+        verb = "stored" if res["stored"] else "deduped, not stored"
+        return (f"crawl experience {verb}: {json.dumps(res)}\n"
+                + backup_rag_db(props, "crawl_experience"))
+    except Exception as exc:
+        return f"crawl experience FAILED openly: {exc}"
+
+
 def crawl_with_summary(task, props, timeout):
     """Crawl, then (switch permitting) prepend Nantu's own summary.
     Summary goes first so the outbox output cap can never truncate
     it away; raw pages follow unchanged."""
     import crawl as crawl_mod
+    decide = None
+    trace_out = {}
+    if str(props.get("crawl_brain_enabled", "")).lower() == "true" \
+            and task.get("brain", True) is not False:
+        decide = brain_decide_factory(task, props)
     status, exit_code, stdout, stderr, reason = crawl_mod.crawl(
-        task, props, timeout)
+        task, props, timeout, decide=decide, trace_out=trace_out)
+    if decide is not None or trace_out.get("pages"):
+        stdout = (stdout + "\n"
+                  + store_crawl_experience(task, props, trace_out)
+                  + "\n")
     if status != "done":
         return status, exit_code, stdout, stderr, reason
     if str(props.get("crawl_summarize_reply", "")).lower() != "true":
@@ -634,6 +785,30 @@ GIT_FORBIDDEN_NAMES = {".env", "credentials.json", "id_rsa",
                        "agent/log.txt", "agent/chat_state.json"}
 
 
+GIT_RAG_DB = "agent/memory/rag.db"
+GIT_SOCIAL_DB = "agent/memory/social.db"
+
+
+def _rag_db_backup_allowed(props):
+    """Pinaki Dec 31, 2026: rag.db backup lives in the Git repo.
+    Narrow exception: exactly agent/memory/rag.db, only while both
+    properties say so. Code defaults fail closed."""
+    return (str(props.get("rag_db_git_backup_enabled", "")).lower()
+            == "true"
+            and str(props.get("git_allowed_binary", "")).strip()
+            == GIT_RAG_DB)
+
+
+def _social_db_backup_allowed(props):
+    """Pinaki Dec 31, 2026 one-place rule applied to social.db:
+    exactly agent/memory/social.db, only while both properties
+    say so. Code defaults fail closed."""
+    return (str(props.get("social_db_git_backup_enabled", "")).lower()
+            == "true"
+            and str(props.get("git_allowed_binary_social", "")).strip()
+            == GIT_SOCIAL_DB)
+
+
 def _git(args, timeout=120):
     return subprocess.run(["git", *args], capture_output=True,
                           text=True, timeout=timeout, cwd=ROOT)
@@ -646,7 +821,9 @@ def git_commit_push(task, props, timeout=300):
     Code-enforced, fail-closed: switch must be on; current branch
     must equal git_allowed_branch (never main); task must name an
     explicit file list (no git add -A / . / wildcards) and a commit
-    message; memory db, inbox/outbox, secrets and binaries refused;
+    message; inbox/outbox, secrets and binaries refused, with
+    one exception: exactly agent/memory/rag.db while the Pinaki-
+    approved rag_db_git_backup switch + git_allowed_binary allow it;
     push is `git push origin <allowed-branch>` only -- no force,
     no other ref, ever. A task can never widen this."""
     if str(props.get("git_commit_push_enabled", "")).lower() != "true":
@@ -673,12 +850,18 @@ def git_commit_push(task, props, timeout=300):
     clean = []
     for f in files:
         f = str(f).strip()
+        rag_db_exception = ((f == GIT_RAG_DB
+                             and _rag_db_backup_allowed(props))
+                            or (f == GIT_SOCIAL_DB
+                                and _social_db_backup_allowed(props)))
         if (not f or f in (".", "-A", "--all") or "*" in f or "?" in f
                 or f.startswith("-") or f.startswith("/")
                 or ".." in Path(f).parts
                 or f in GIT_FORBIDDEN_NAMES
-                or f.startswith(GIT_FORBIDDEN_PREFIXES)
-                or f.lower().endswith(GIT_FORBIDDEN_SUFFIXES)
+                or (f.startswith(GIT_FORBIDDEN_PREFIXES)
+                    and not rag_db_exception)
+                or (f.lower().endswith(GIT_FORBIDDEN_SUFFIXES)
+                    and not rag_db_exception)
                 or ".parts" in f):
             return "failed", None, "", "", f"file refused: {f!r}"
         if confined(f) is None or not (ROOT / f).is_file():
@@ -726,6 +909,57 @@ def git_commit_push(task, props, timeout=300):
                 "", None)
     except subprocess.TimeoutExpired:
         return "timeout", None, "", "", "git timed out"
+
+
+def backup_rag_db(props, reason):
+    """Auto-refresh the Git copy of rag.db after a RAG mutation
+    (Pinaki Dec 31, 2026). Commits+pushes rag.db ALONE to the
+    allowed branch; merging to main stays Pinaki's PR step.
+    Returns an open one-line note; never raises, so lesson storage
+    cannot fail because a backup did."""
+    if not _rag_db_backup_allowed(props):
+        return "rag.db Git backup: off (rag_db_git_backup_enabled)"
+    try:
+        status, _rc, stdout, _stderr, why = git_commit_push(
+            {"branch": str(props.get("git_allowed_branch", "")).strip(),
+             "files": [GIT_RAG_DB],
+             "message": (f"Nantu: rag.db backup ({reason})\n\n"
+                         "Auto-refresh of agent/memory/rag.db so the "
+                         "Git repo always holds a restorable copy "
+                         "(Pinaki approved Dec 31, 2026).")},
+            props)
+    except Exception as exc:
+        return f"rag.db Git backup FAILED openly: {exc}"
+    if status == "done":
+        first = stdout.splitlines()[0] if stdout.splitlines() else ""
+        return f"rag.db Git backup: {first}"
+    if why and "nothing to commit" in why:
+        return "rag.db Git backup: already current in Git"
+    return f"rag.db Git backup FAILED openly: {why or status}"
+
+
+def backup_social_db(props, reason):
+    """Auto-refresh Git copy of social.db after a social reindex
+    (Pinaki Dec 31, 2026). Open note; never raises."""
+    if not _social_db_backup_allowed(props):
+        return "social.db Git backup: off (social_db_git_backup_enabled)"
+    try:
+        status, _rc, stdout, _stderr, why = git_commit_push(
+            {"branch": str(props.get("git_allowed_branch", "")).strip(),
+             "files": [GIT_SOCIAL_DB],
+             "message": (f"Nantu: social.db backup ({reason})\n\n"
+                         "Auto-refresh of agent/memory/social.db so "
+                         "the Git repo holds a restorable copy "
+                         "(Pinaki approved Dec 31, 2026).")},
+            props)
+    except Exception as exc:
+        return f"social.db Git backup FAILED openly: {exc}"
+    if status == "done":
+        first = stdout.splitlines()[0] if stdout.splitlines() else ""
+        return f"social.db Git backup: {first}"
+    if why and "nothing to commit" in why:
+        return "social.db Git backup: already current in Git"
+    return f"social.db Git backup FAILED openly: {why or status}"
 
 
 def execute(task, props):
@@ -780,7 +1014,9 @@ def execute(task, props):
                 stats = rag_mod.build_index(props)
                 return ("done", 0,
                         "RAG index rebuilt: "
-                        + json.dumps(stats, indent=2) + "\n", "", None)
+                        + json.dumps(stats, indent=2) + "\n"
+                        + backup_rag_db(props, "rag_reindex") + "\n",
+                        "", None)
             query = str(task.get("query", "")).strip()
             if not query:
                 return "failed", None, "", "", "rag_probe needs query"
@@ -797,6 +1033,36 @@ def execute(task, props):
             return "failed", None, "", "", f"rag {action} failed: {exc}"
 
 
+    if action in ("social_rag_reindex", "social_rag_probe"):
+        # Social RAG (Pinaki Dec 31, 2026): separate social.db from
+        # curated agent/social-knowledge.md.
+        if str(props.get("social_rag_enabled", "")).lower() != "true":
+            return ("failed", None, "", "",
+                    "social_rag_enabled is off in nantu.properties")
+        try:
+            import rag as rag_mod
+            if action == "social_rag_reindex":
+                stats = rag_mod.build_social_index(props)
+                return ("done", 0,
+                        "Social RAG index rebuilt: "
+                        + json.dumps(stats, indent=2) + "\n"
+                        + backup_social_db(props, "social_rag_reindex")
+                        + "\n", "", None)
+            query = str(task.get("query", "")).strip()
+            if not query:
+                return "failed", None, "", "", "social_rag_probe needs query"
+            hits, note = rag_mod.retrieve_social(query, props)
+            lines = [f"Social RAG probe: {query!r}"]
+            if note:
+                lines.append(f"note: {note}")
+            for h in hits:
+                lines.append(f"{h['score']} [{h['id']} | {h['section']}]"
+                             f" {h['text']}")
+            lines.append(rag_mod.social_footer(hits, note))
+            return "done", 0, "\n".join(lines) + "\n", "", None
+        except Exception as exc:
+            return "failed", None, "", "", f"social rag {action} failed: {exc}"
+
     if action in ("rag_store_lesson", "rag_autostore_board"):
         # RAG phase 2 (Pinaki approved Dec 31, 2026): auto-store
         # corrections from Pinaki/Bantu/board only. Web/crawl text
@@ -812,7 +1078,9 @@ def execute(task, props):
                 res = rag_mod.autostore_board(props)
                 return ("done", 0,
                         "RAG autostore board: "
-                        + json.dumps(res, indent=2) + "\n", "", None)
+                        + json.dumps(res, indent=2) + "\n"
+                        + backup_rag_db(props, "rag_autostore_board")
+                        + "\n", "", None)
             res = rag_mod.store_lesson(
                 task.get("lesson", task.get("text", "")),
                 task.get("source", ""), task.get("who", ""), props,
@@ -820,7 +1088,9 @@ def execute(task, props):
             verb = "stored" if res["stored"] else "deduped, not stored"
             return ("done", 0,
                     f"RAG lesson {verb}: "
-                    + json.dumps(res, indent=2) + "\n", "", None)
+                    + json.dumps(res, indent=2) + "\n"
+                    + backup_rag_db(props, "rag_store_lesson") + "\n",
+                    "", None)
         except Exception as exc:
             return "failed", None, "", "", f"rag {action} failed: {exc}"
 
@@ -850,7 +1120,8 @@ def execute(task, props):
             except Exception as exc:
                 note = f" RAG autostore failed openly: {exc}"
         return ("done", 0,
-                f"Lesson appended to AGENT.md §9: {lesson}\n{note}\n",
+                f"Lesson appended to AGENT.md §9: {lesson}\n{note}\n"
+                + backup_rag_db(props, "append_lesson") + "\n",
                 "", None)
 
     if action == "git_commit_push":
