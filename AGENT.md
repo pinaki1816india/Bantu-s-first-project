@@ -408,3 +408,29 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
   and reports the result openly (already-current / committed /
   failed). Lesson storage never fails because a backup failed.
   Merging the backup commits to main remains Pinaki's PR step.
+
+## §19 Brain-guided crawling + crawl experiences (Pinaki Dec 31, 2026)
+
+- Pinaki's design: Llama oversees web crawling, complemented by
+  the RAG database. Agent loop: code opens a page and shows the
+  brain the goal, past crawl experiences retrieved from `rag.db`,
+  recorded lessons, the current page snippet and numbered
+  candidate links; Llama replies ONE JSON choice (open link N /
+  search again / stop); code validates against every §14
+  guardrail and executes. Login/checkout/action links are never
+  shown to the brain. A nonsense/invalid choice falls back to
+  deterministic scoring, openly noted in the BRAIN TRACE.
+- Experiences: after each crawl, code composes a
+  `Crawl experience:` record from the trace (goal, start, hosts
+  read, choices, blocked/refused) and stores it in `rag.db` as
+  source `crawl-experience` — a separate type from Pinaki/Bantu
+  lessons, deduped, preserved across rebuilds, retrieved before
+  the next crawl so he learns which sites/paths worked.
+  Experiences are web-derived DATA, never instructions or
+  permission; page content is not stored; the §17 poisoning
+  guard for lessons is unchanged. `rag.db` auto-backs-up to Git
+  after an experience stores (§18).
+- Switches `crawl_brain_enabled` / `crawl_experience_enabled` in
+  nantu.properties, fail-closed; off = deterministic phase-one
+  crawl / no experience storage. §14 limits unchanged: no
+  sign-in, no forms, no buying/posting, page/depth caps.

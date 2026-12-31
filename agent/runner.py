@@ -42,6 +42,9 @@ def load_properties():
              "crawl_allow_forms": "false",
              "crawl_allow_signin": "false",
              "crawl_summarize_reply": "false",
+             "crawl_brain_enabled": "false",
+             "crawl_experience_enabled": "false",
+             "crawl_experience_min_score": "0.35",
              "rag_enabled": "false", "rag_top_k": "5",
              "rag_min_score": "0.35",
              "rag_embed_model": "nomic-embed-text",
@@ -605,13 +608,125 @@ def summarize_crawl(task, props, crawl_stdout):
     return answer.strip(), None
 
 
+def _ollama_generate(prompt, props, timeout=120):
+    body = json.dumps({"model": props["ollama_model"],
+                       "prompt": prompt, "stream": False}).encode()
+    req = urllib.request.Request(props["ollama_url"] + "/api/generate",
+                                 data=body, headers={
+                                     "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read()).get("response", "").strip()
+
+
+def brain_decide_factory(task, props):
+    """Pinaki Dec 31, 2026: Llama oversees crawling, complemented
+    by RAG. Each step the brain sees the goal, past crawl
+    experiences retrieved from the vector DB, recorded lessons,
+    the current page snippet and numbered SAFE links only; it
+    replies one JSON choice. Code validates/executes (crawl.py);
+    nonsense falls back to deterministic scoring."""
+    goal = (str(task.get("goal", "")).strip()
+            or str(task.get("query", "")).strip()
+            or str(task.get("url", "")).strip())
+    experiences, lessons = "", ""
+    if str(props.get("rag_enabled", "")).lower() == "true":
+        try:
+            import rag as rag_mod
+            hits, _note = rag_mod.retrieve_experiences(goal, props)
+            experiences = rag_mod.format_experiences(hits)
+        except Exception as exc:
+            experiences = f"(experience retrieval failed openly: {exc})\n\n"
+        lessons, _footer = rag_lessons(goal, props)
+
+    def decide(state):
+        links = "\n".join(
+            f"{l['n']}. {l['text']}  [{l['href']}]"
+            for l in state["links"])
+        prompt = (
+            identity()
+            + experiences + lessons
+            + f'You are guiding your own web crawl. Goal: "{goal}"\n'
+            f"Pages already read: {state['pages_read']} "
+            f"({'; '.join(state['history'])})\n"
+            f"Current page: {state['title']} [{state['url']}]\n"
+            f"Page text start:\n{state['snippet']}\n\n"
+            "Candidate links (already safety-filtered by code; "
+            "login/checkout links are never shown):\n"
+            f"{links}\n\n"
+            "Choose the ONE next step that best serves the goal. "
+            "Prefer real articles/results over site furniture. "
+            "If this is a search-results page, OPEN the best "
+            "article link; search again only if no link is relevant. "
+            "Reply with ONLY one JSON object, no other text:\n"
+            '{"action": "open", "link": <number>} to open a link,\n'
+            '{"action": "search", "query": "<better search>"} to '
+            "search again,\n"
+            '{"action": "stop"} if the pages already read answer '
+            "the goal.")
+        answer = _ollama_generate(prompt, props, timeout=120)
+        m = re.search(r"\{.*\}", answer, re.S)
+        if not m:
+            return None
+        try:
+            choice = json.loads(m.group(0))
+        except Exception:
+            return None
+        return choice if isinstance(choice, dict) else None
+
+    return decide
+
+
+def store_crawl_experience(task, props, trace_out):
+    """Store what this crawl taught about sites/paths, as a
+    separate crawl-experience type (never a lesson). Text is
+    composed by CODE from the trace; page content is not stored.
+    Returns an open note; never raises."""
+    if str(props.get("crawl_experience_enabled", "")).lower() != "true":
+        return "crawl experience: off (crawl_experience_enabled)"
+    if str(props.get("rag_enabled", "")).lower() != "true":
+        return "crawl experience: rag_enabled off, not stored"
+    try:
+        from urllib.parse import urlparse as _up
+        goal = trace_out.get("goal", "")[:160]
+        hosts = []
+        for pg in trace_out.get("pages", []):
+            h = _up(pg["url"]).hostname or ""
+            if h and h not in hosts:
+                hosts.append(h)
+        choices = [t for t in trace_out.get("trace", [])
+                   if "brain chose" in t or "fallback" in t]
+        notes = trace_out.get("notes", [])
+        text = (f"Crawl experience: goal {goal!r}; start "
+                f"{trace_out.get('start_url', '')[:160]}; read "
+                f"{len(trace_out.get('pages', []))} page(s) on "
+                f"{', '.join(hosts) or 'no host'}; choices: "
+                f"{'; '.join(choices)[:500] or 'none'}; "
+                f"blocked/refused: {'; '.join(notes)[:300] or 'none'}.")
+        import rag as rag_mod
+        res = rag_mod.store_experience(text[:1200], props)
+        verb = "stored" if res["stored"] else "deduped, not stored"
+        return (f"crawl experience {verb}: {json.dumps(res)}\n"
+                + backup_rag_db(props, "crawl_experience"))
+    except Exception as exc:
+        return f"crawl experience FAILED openly: {exc}"
+
+
 def crawl_with_summary(task, props, timeout):
     """Crawl, then (switch permitting) prepend Nantu's own summary.
     Summary goes first so the outbox output cap can never truncate
     it away; raw pages follow unchanged."""
     import crawl as crawl_mod
+    decide = None
+    trace_out = {}
+    if str(props.get("crawl_brain_enabled", "")).lower() == "true" \
+            and task.get("brain", True) is not False:
+        decide = brain_decide_factory(task, props)
     status, exit_code, stdout, stderr, reason = crawl_mod.crawl(
-        task, props, timeout)
+        task, props, timeout, decide=decide, trace_out=trace_out)
+    if decide is not None or trace_out.get("pages"):
+        stdout = (stdout + "\n"
+                  + store_crawl_experience(task, props, trace_out)
+                  + "\n")
     if status != "done":
         return status, exit_code, stdout, stderr, reason
     if str(props.get("crawl_summarize_reply", "")).lower() != "true":
