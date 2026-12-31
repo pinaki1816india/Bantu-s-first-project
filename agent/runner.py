@@ -58,6 +58,8 @@ def load_properties():
              "social_rag_min_score": "0.50",
              "social_db_git_backup_enabled": "false",
              "git_allowed_binary_social": "",
+             "social_experience_enabled": "false",
+             "social_experience_min_score": "0.35",
              "allow_delete_after_verify": "false", "delete_hold_names": ""}
     try:
         for line in PROPERTIES.read_text().splitlines():
@@ -142,7 +144,21 @@ def social_knowledge(query, props):
     try:
         import rag as rag_mod
         hits, note = rag_mod.retrieve_social(str(query)[:1000], props)
-        return rag_mod.format_social(hits), rag_mod.social_footer(hits, note)
+        block = rag_mod.format_social(hits)
+        footer = rag_mod.social_footer(hits, note)
+        # Stage 3: past graded experiences ride alongside knowledge,
+        # labelled separately (data, not instructions).
+        if str(props.get("social_experience_enabled", "")).lower() == "true":
+            try:
+                ehits, _enote = rag_mod.retrieve_social_experiences(
+                    str(query)[:1000], props)
+                if ehits:
+                    block += rag_mod.format_social_experiences(ehits)
+                    footer += " | Social experiences used: " + ", ".join(
+                        f"{h['id']}({h['score']})" for h in ehits)
+            except Exception as exc:
+                footer += f" | Social experiences used: none ({exc})"
+        return block, footer
     except Exception as exc:
         return "", f"Social RAG used: none (retrieval failed: {exc})"
 
@@ -1062,6 +1078,39 @@ def execute(task, props):
             return "done", 0, "\n".join(lines) + "\n", "", None
         except Exception as exc:
             return "failed", None, "", "", f"social rag {action} failed: {exc}"
+
+    if action == "social_experience_store":
+        # Stage 3 (Pinaki Dec 31, 2026): Bantu/Pinaki grades a
+        # social task; CODE composes + stores the experience in
+        # social.db (separate type, data not instructions), then
+        # auto-backs-up social.db to Git. Fail-closed switch.
+        if str(props.get("social_rag_enabled", "")).lower() != "true":
+            return "failed", None, "", "", "social_rag_enabled is off"
+        if str(props.get("social_experience_enabled", "")).lower() != "true":
+            return ("failed", None, "", "",
+                    "social_experience_enabled is off in nantu.properties")
+        task_text = str(task.get("task_text", "")).strip()
+        answer = str(task.get("answer", "")).strip()
+        grade = str(task.get("grade", "")).strip()
+        correction = str(task.get("correction", "")).strip()
+        retrieved = str(task.get("retrieved", "")).strip()
+        if not (task_text and answer and grade):
+            return ("failed", None, "", "",
+                    "social_experience_store needs task_text, answer, grade")
+        text = (f"Social experience: task: {task_text} "
+                f"Retrieved: {retrieved or 'none recorded'}. "
+                f"Nantu answered: {answer} Grade: {grade}. "
+                f"Correction: {correction or 'none needed'}")
+        try:
+            import rag as rag_mod
+            result = rag_mod.store_social_experience(text, props)
+            return ("done", 0,
+                    "Social experience: " + json.dumps(result) + "\n"
+                    + backup_social_db(props, "social_experience_store")
+                    + "\n", "", None)
+        except Exception as exc:
+            return ("failed", None, "", "",
+                    f"social_experience_store failed: {exc}")
 
     if action in ("rag_store_lesson", "rag_autostore_board"):
         # RAG phase 2 (Pinaki approved Dec 31, 2026): auto-store

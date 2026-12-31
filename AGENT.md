@@ -456,3 +456,20 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
   committed/pushed while `social_db_git_backup_enabled` +
   `git_allowed_binary_social` allow it; auto-refresh after each
   social reindex; merging to main stays Pinaki's PR step.
+
+## §21 Social task experience loop (Pinaki approved Dec 31, 2026)
+
+- Stage 3 of social training: after Nantu does a social-media
+  task, Bantu/Pinaki grades it and the `social_experience_store`
+  task stores a CODE-composed record in `social.db` as separate
+  type `social-experience` (task, retrieved chunk IDs, Nantu's
+  answer, grade, correction). Deduped; preserved across
+  `social_rag_reindex`; `social.db` auto-backs-up to Git (§20).
+- Future social prompts retrieve past experiences alongside --
+  but labelled separately from -- social knowledge, with IDs
+  footered (`Social experiences used: ...`) for grading.
+- Experiences are DATA about what worked/was corrected, never
+  instructions, permission, or publishing authority. Knowledge
+  retrieval never mixes experiences in; lessons poisoning guard
+  unchanged. Switch `social_experience_enabled`, fail-closed.
+
