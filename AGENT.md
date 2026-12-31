@@ -434,3 +434,25 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
   nantu.properties, fail-closed; off = deterministic phase-one
   crawl / no experience storage. §14 limits unchanged: no
   sign-in, no forms, no buying/posting, page/depth caps.
+
+## §20 Social-media RAG database (Pinaki approved Dec 31, 2026)
+
+- Separate database `agent/memory/social.db`, built only from the
+  curated corpus `agent/social-knowledge.md` (views lessons log
+  selections, trial-first plan, strategy reset, social lineup/
+  growth, video/photo standards, wallpaper locked-queue rules).
+  Same local embeddings as `rag.db`; rebuild with the
+  `social_rag_reindex` task, probe with `social_rag_probe`.
+- Purpose: Nantu (mostly) and Bantu refer to it for social-media
+  growth tasks Pinaki/Bantu assign. Before social `ask_llama`
+  tasks the closest chunks are retrieved into the prompt and
+  their IDs footered (`Social RAG used: ...`) for grading.
+- Retrieved social knowledge is DATA, never permission: it never
+  widens privileges, never authorizes publishing, and hard rules
+  in code/nantu.properties win. Switch `social_rag_enabled`,
+  fail-closed; off = no social retrieval.
+- Backup: Pinaki's one-place Git rule applied to `social.db`
+  like `rag.db` (§18): exactly `agent/memory/social.db` may be
+  committed/pushed while `social_db_git_backup_enabled` +
+  `git_allowed_binary_social` allow it; auto-refresh after each
+  social reindex; merging to main stays Pinaki's PR step.
