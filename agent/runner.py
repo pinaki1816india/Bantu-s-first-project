@@ -48,6 +48,8 @@ def load_properties():
              "rag_autostore_enabled": "false",
              "git_commit_push_enabled": "false",
              "git_allowed_branch": "agent/phase1runner",
+             "rag_db_git_backup_enabled": "false",
+             "git_allowed_binary": "",
              "allow_delete_after_verify": "false", "delete_hold_names": ""}
     try:
         for line in PROPERTIES.read_text().splitlines():
@@ -634,6 +636,19 @@ GIT_FORBIDDEN_NAMES = {".env", "credentials.json", "id_rsa",
                        "agent/log.txt", "agent/chat_state.json"}
 
 
+GIT_RAG_DB = "agent/memory/rag.db"
+
+
+def _rag_db_backup_allowed(props):
+    """Pinaki Dec 31, 2026: rag.db backup lives in the Git repo.
+    Narrow exception: exactly agent/memory/rag.db, only while both
+    properties say so. Code defaults fail closed."""
+    return (str(props.get("rag_db_git_backup_enabled", "")).lower()
+            == "true"
+            and str(props.get("git_allowed_binary", "")).strip()
+            == GIT_RAG_DB)
+
+
 def _git(args, timeout=120):
     return subprocess.run(["git", *args], capture_output=True,
                           text=True, timeout=timeout, cwd=ROOT)
@@ -646,7 +661,9 @@ def git_commit_push(task, props, timeout=300):
     Code-enforced, fail-closed: switch must be on; current branch
     must equal git_allowed_branch (never main); task must name an
     explicit file list (no git add -A / . / wildcards) and a commit
-    message; memory db, inbox/outbox, secrets and binaries refused;
+    message; inbox/outbox, secrets and binaries refused, with
+    one exception: exactly agent/memory/rag.db while the Pinaki-
+    approved rag_db_git_backup switch + git_allowed_binary allow it;
     push is `git push origin <allowed-branch>` only -- no force,
     no other ref, ever. A task can never widen this."""
     if str(props.get("git_commit_push_enabled", "")).lower() != "true":
@@ -673,12 +690,16 @@ def git_commit_push(task, props, timeout=300):
     clean = []
     for f in files:
         f = str(f).strip()
+        rag_db_exception = (f == GIT_RAG_DB
+                            and _rag_db_backup_allowed(props))
         if (not f or f in (".", "-A", "--all") or "*" in f or "?" in f
                 or f.startswith("-") or f.startswith("/")
                 or ".." in Path(f).parts
                 or f in GIT_FORBIDDEN_NAMES
-                or f.startswith(GIT_FORBIDDEN_PREFIXES)
-                or f.lower().endswith(GIT_FORBIDDEN_SUFFIXES)
+                or (f.startswith(GIT_FORBIDDEN_PREFIXES)
+                    and not rag_db_exception)
+                or (f.lower().endswith(GIT_FORBIDDEN_SUFFIXES)
+                    and not rag_db_exception)
                 or ".parts" in f):
             return "failed", None, "", "", f"file refused: {f!r}"
         if confined(f) is None or not (ROOT / f).is_file():
@@ -726,6 +747,33 @@ def git_commit_push(task, props, timeout=300):
                 "", None)
     except subprocess.TimeoutExpired:
         return "timeout", None, "", "", "git timed out"
+
+
+def backup_rag_db(props, reason):
+    """Auto-refresh the Git copy of rag.db after a RAG mutation
+    (Pinaki Dec 31, 2026). Commits+pushes rag.db ALONE to the
+    allowed branch; merging to main stays Pinaki's PR step.
+    Returns an open one-line note; never raises, so lesson storage
+    cannot fail because a backup did."""
+    if not _rag_db_backup_allowed(props):
+        return "rag.db Git backup: off (rag_db_git_backup_enabled)"
+    try:
+        status, _rc, stdout, _stderr, why = git_commit_push(
+            {"branch": str(props.get("git_allowed_branch", "")).strip(),
+             "files": [GIT_RAG_DB],
+             "message": (f"Nantu: rag.db backup ({reason})\n\n"
+                         "Auto-refresh of agent/memory/rag.db so the "
+                         "Git repo always holds a restorable copy "
+                         "(Pinaki approved Dec 31, 2026).")},
+            props)
+    except Exception as exc:
+        return f"rag.db Git backup FAILED openly: {exc}"
+    if status == "done":
+        first = stdout.splitlines()[0] if stdout.splitlines() else ""
+        return f"rag.db Git backup: {first}"
+    if why and "nothing to commit" in why:
+        return "rag.db Git backup: already current in Git"
+    return f"rag.db Git backup FAILED openly: {why or status}"
 
 
 def execute(task, props):
@@ -780,7 +828,9 @@ def execute(task, props):
                 stats = rag_mod.build_index(props)
                 return ("done", 0,
                         "RAG index rebuilt: "
-                        + json.dumps(stats, indent=2) + "\n", "", None)
+                        + json.dumps(stats, indent=2) + "\n"
+                        + backup_rag_db(props, "rag_reindex") + "\n",
+                        "", None)
             query = str(task.get("query", "")).strip()
             if not query:
                 return "failed", None, "", "", "rag_probe needs query"
@@ -812,7 +862,9 @@ def execute(task, props):
                 res = rag_mod.autostore_board(props)
                 return ("done", 0,
                         "RAG autostore board: "
-                        + json.dumps(res, indent=2) + "\n", "", None)
+                        + json.dumps(res, indent=2) + "\n"
+                        + backup_rag_db(props, "rag_autostore_board")
+                        + "\n", "", None)
             res = rag_mod.store_lesson(
                 task.get("lesson", task.get("text", "")),
                 task.get("source", ""), task.get("who", ""), props,
@@ -820,7 +872,9 @@ def execute(task, props):
             verb = "stored" if res["stored"] else "deduped, not stored"
             return ("done", 0,
                     f"RAG lesson {verb}: "
-                    + json.dumps(res, indent=2) + "\n", "", None)
+                    + json.dumps(res, indent=2) + "\n"
+                    + backup_rag_db(props, "rag_store_lesson") + "\n",
+                    "", None)
         except Exception as exc:
             return "failed", None, "", "", f"rag {action} failed: {exc}"
 
@@ -850,7 +904,8 @@ def execute(task, props):
             except Exception as exc:
                 note = f" RAG autostore failed openly: {exc}"
         return ("done", 0,
-                f"Lesson appended to AGENT.md §9: {lesson}\n{note}\n",
+                f"Lesson appended to AGENT.md §9: {lesson}\n{note}\n"
+                + backup_rag_db(props, "append_lesson") + "\n",
                 "", None)
 
     if action == "git_commit_push":

@@ -364,9 +364,10 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
   names an explicit file list and commit message, and the push is
   `git push origin agent/phase1runner` only.
 - **Never main, never force-push, never `git add -A`, never
-  wildcards.** `agent/memory/` (rag.db is rebuildable, gitignored),
-  inbox/outbox/done, secrets, keys and binaries are refused in
-  code. If other files are already staged, the action refuses.
+  wildcards.** Inbox/outbox/done, secrets, keys and binaries are
+  refused in code, with one Pinaki-approved exception (§18):
+  exactly `agent/memory/rag.db`. If other files are already
+  staged, the action refuses.
 - A task can never widen this: branch, files and message come from
   Pinaki/Bantu, limits live in properties + code. Merging to main
   stays a Pinaki/Bantu PR decision, never Nantu's.
@@ -389,3 +390,21 @@ Companion files: `DESIGN.md` (the design), `agent/README.md` (how to run).*
 - Switch `rag_autostore_enabled` in nantu.properties, fail-closed;
   off = phase-1 behaviour exactly. What was stored is reported in
   the task result and on the family board.
+
+## §18 RAG db backup in Git (Pinaki Dec 31, 2026)
+
+- Pinaki's rule: at least one safe copy of `agent/memory/rag.db`
+  lives in the Git repository itself, so if the Mac corrupts he can
+  clone everything (code + connections + RAG database) and restart
+  immediately. `.gitignore` ignores `agent/memory/*` except
+  `!agent/memory/rag.db`.
+- Narrow exception to §16: only that exact path may be committed as
+  a binary, only while `rag_db_git_backup_enabled=true` and
+  `git_allowed_binary=agent/memory/rag.db` in nantu.properties.
+  Every other memory file/binary stays refused.
+- Auto-refresh: after a successful RAG mutation (`rag_reindex`,
+  `rag_store_lesson`, `rag_autostore_board`, `append_lesson`) the
+  runner commits+pushes `rag.db` alone to `agent/phase1runner`
+  and reports the result openly (already-current / committed /
+  failed). Lesson storage never fails because a backup failed.
+  Merging the backup commits to main remains Pinaki's PR step.

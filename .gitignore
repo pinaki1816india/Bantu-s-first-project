@@ -11,4 +11,5 @@ agent/voice.log
 agent/live_test_result.txt
 agent/live_test_v5.py
 agent/live_test_v5b.py
-agent/memory/
+agent/memory/*
+!agent/memory/rag.db
